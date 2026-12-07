@@ -1,6 +1,8 @@
 {
-  "allowed_chat_ids": [],
+  "allowed_chat_ids": [
+    97100210
+  ],
   "last_check": null,
-  "last_poll": "2026-12-07T08:11:37Z",
-  "offset": 0
+  "last_poll": "2026-12-07T08:19:40Z",
+  "offset": 260279700
 }

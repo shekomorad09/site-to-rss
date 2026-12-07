@@ -38,6 +38,7 @@ from datetime import datetime, timezone
 from urllib.parse import urljoin, urlparse
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
+from io import BytesIO
 
 import generate_feed as gf
 
@@ -103,6 +104,33 @@ class BotAPI:
                          {"chat_id": chat_id, "photo": photo_url,
                           "caption": caption})
 
+    def send_photo_file(self, chat_id, photo_bytes, caption):
+        """Upload a photo as a file (multipart) instead of by URL."""
+        boundary = "----feedpulseboundary7d3f"
+        head = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="chat_id"\r\n\r\n'
+            f"{chat_id}\r\n"
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="caption"\r\n\r\n'
+            f"{caption}\r\n"
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="photo"; filename="cover.jpg"\r\n'
+            "Content-Type: image/jpeg\r\n\r\n"
+        ).encode("utf-8")
+        body = head + photo_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+        req = Request(self.base + "/sendPhoto", data=body, method="POST")
+        req.add_header("Content-Type",
+                       f"multipart/form-data; boundary={boundary}")
+        try:
+            with urlopen(req, timeout=60) as r:
+                return json.loads(r.read())
+        except HTTPError as e:
+            detail = e.read().decode("utf-8", "ignore")[:500]
+            raise RuntimeError(f"Telegram sendPhoto HTTP {e.code}: {detail}")
+        except URLError as e:
+            raise RuntimeError(f"Telegram sendPhoto failed: {e}")
+
 
 # ------------------------------------------------------------- templates
 def item_text(item, field):
@@ -138,17 +166,65 @@ def fit_text(tmpl, item, limit):
     return text
 
 
-def post_item(api, chat_id, item, tmpl):
-    """Photo + caption when there is a cover image, else a text message."""
-    img = item_text(item, "image")
+def photo_bytes_for(url, max_side=1280):
+    """Download an image and return Telegram-friendly JPEG bytes.
+
+    Telegram could not fetch the CDN URL directly
+    ("failed to get HTTP URL content"), so the bot downloads the image
+    itself, re-encodes it as RGB JPEG and shrinks it to fit the message.
+    Returns None when the download or conversion fails.
+    """
+    try:
+        req = Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urlopen(req, timeout=30) as r:
+            data = r.read()
+    except Exception as e:
+        print(f"  ! photo download failed ({e})")
+        return None
+    if len(data) > 10 * 1024 * 1024:
+        print("  ! photo too large, skipping")
+        return None
+    try:
+        from PIL import Image
+    except ImportError:
+        return data if data[:3] == b"\xff\xd8\xff" else None
+    try:
+        im = Image.open(BytesIO(data)).convert("RGB")
+        if max(im.size) > max_side:
+            im.thumbnail((max_side, max_side), Image.LANCZOS)
+        out = BytesIO()
+        im.save(out, "JPEG", quality=85)
+        return out.getvalue()
+    except Exception as e:
+        print(f"  ! photo convert failed ({e})")
+        return None
+
+
+def send_with_photo(api, chat_id, img, caption):
+    """Send a caption with its image: upload the file first (the bot
+    downloads and re-encodes it), fall back to the image URL, then text."""
     if img:
+        data = photo_bytes_for(img)
+        if data:
+            try:
+                api.send_photo_file(chat_id, data, caption)
+                return True
+            except Exception as e:
+                print(f"  ! sendPhoto upload failed ({e}), trying URL")
         try:
-            api.send_photo(chat_id, img, fit_text(tmpl, item, CAPTION_LIMIT))
+            api.send_photo(chat_id, img, caption)
             return True
         except Exception as e:
             print(f"  ! sendPhoto failed ({e}), falling back to text")
-    api.send_message(chat_id, fit_text(tmpl, item, MESSAGE_LIMIT))
+    api.send_message(chat_id, caption)
     return True
+
+
+def post_item(api, chat_id, item, tmpl):
+    """Photo + caption when there is a cover image, else a text message."""
+    img = item_text(item, "image")
+    caption = fit_text(tmpl, item, CAPTION_LIMIT if img else MESSAGE_LIMIT)
+    return send_with_photo(api, chat_id, img, caption)
 
 
 # ------------------------------------------------------------------- bot
@@ -338,13 +414,7 @@ class Bot:
         img = item.get("image") or ""
         limit = CAPTION_LIMIT - len(header) if img else MESSAGE_LIMIT
         text = header + fit_text(self.templates["default"], item, limit)
-        if img:
-            try:
-                self.api.send_photo(chat_id, img, text)
-                return
-            except Exception as e:
-                print(f"  ! preview sendPhoto failed ({e}), falling back to text")
-        self.reply(chat_id, text)
+        send_with_photo(self.api, chat_id, img, text)
 
     def _newest_item(self):
         import xml.etree.ElementTree as ET

@@ -23,6 +23,10 @@ Tests:
   T10 /add sends verdict + instant trial; zero-item /add sends no trial
   T11 prune_seen keeps newest 200 with structure preserved (dict,
       flat list, per-source dict, under-limit) + README Status update
+  T12 no-repeat rule: dedup by guid OR canonical link (new guid +
+      seen link excluded), /add seeds current items after the trial,
+      following check posts 0 while a genuinely new item still posts;
+      live miraxd case: 15 items, 0 new against comss-club seen URLs
 """
 import json
 import os
@@ -37,7 +41,7 @@ SRC = "/home/hatch/workspace/rss-project"
 TMP = tempfile.mkdtemp(prefix="rss-test-")
 for f in ("bot.py", "generate_feed.py", "maintenance.py", "README.md",
           "sources.json", "templates.json", "seen.json", "bot-state.json",
-          "comss-club.xml", "comss-club-dec.html"):
+          "comss-club.xml", "comss-club-dec.html", "miraxd-club.xml"):
     shutil.copy(os.path.join(SRC, f), os.path.join(TMP, f))
 sys.path.insert(0, TMP)
 import generate_feed as gf  # noqa: E402
@@ -339,9 +343,12 @@ check("T6c all placeholders replaced",
 # ------------------------------------------------------------------ T7
 api2 = FakeAPI()
 b2 = botmod.Bot(api2, env={"TELEGRAM_CHAT_ID": "111"})
-# pretend all but the first guid were already posted
-all_guids = b2.seen.get("guids", [])
-b2.seen["guids"] = all_guids[1:]
+# seen محدد صراحة من الفيكسچر: كل الروابط ما عدا الأول (الأحدث) —
+# مينفعش نفترض محتوى الملف، لأن /add في T5/T10 بيسيّد عناصر جديدة
+fixture_guids = [i.findtext("link") for i in
+                 ET.parse(os.path.join(TMP, "comss-club.xml")).getroot()
+                 .find("channel").findall("item")]
+b2.seen["guids"] = fixture_guids[1:]
 botmod.save_json("seen.json", b2.seen)
 posted = b2.check_and_post()
 check("T7a check posts only the 1 unseen item", posted == 1,
@@ -425,6 +432,132 @@ check("T11g README Status updated in place, once only",
       and "المصادر المسجلة: 5" in text2
       and "2026-12-07" not in text2
       and "## إزاي بيشتغل لوحده" in text2)
+
+# ------------------------------------------------------------------ T12
+# قاعدة عدم التكرار: عنصر يُحسب مبعوتاً لو معرّفه أو رابطه الموحّد في
+# seen — و /add بيسجّل عناصر المصدر الحالية بعد التجربة الفورية.
+check("T12a canonical_link normalizes scheme/host/fragment/slash",
+      botmod.canonical_link("https://EXAMPLE.com/p/1#frag") ==
+      "https://example.com/p/1"
+      and botmod.canonical_link("https://example.com/p/1/") ==
+      "https://example.com/p/1"
+      and botmod.canonical_link(
+          "https://www.comss.ru/page.php?id=16682") ==
+      "https://www.comss.ru/page.php?id=16682"
+      and botmod.canonical_link("") == "")
+check("T12b item_keys = guid + canonical link (or link only)",
+      botmod.item_keys({"guid": "comss-16682",
+                        "link": "https://www.comss.ru/page.php?id=16682"}) ==
+      {"comss-16682", "https://www.comss.ru/page.php?id=16682"}
+      and botmod.item_keys({"link": "https://example.com/1"}) ==
+      {"https://example.com/1"})
+
+# الحالة الحيّة: فيد miraxd-max (15 عنصراً) مقابل seen.json في الريبو
+# وقت التنفيذ (17 رابط comss) — كل الروابط مبعوتة أصلاً، ولا معرّف
+# واحد (comss-N) موجود في seen: مطابقة المعرّف وحدها تفوّت الـ 15.
+REPO_SEEN = {f"https://www.comss.ru/page.php?id={i}" for i in (
+    10781, 12868, 13921, 15503, 15769, 16158, 16682, 18193, 21885,
+    22183, 23141, 23226, 5230, 5232, 6791, 6922, 7968)}
+miraxd_text = open(os.path.join(TMP, "miraxd-club.xml"),
+                   encoding="utf-8").read()
+miraxd_items = gf.parse_feed_xml(miraxd_text,
+                                 "https://miraxd-max.github.io/")
+miraxd_new = [it for it in miraxd_items
+              if not (botmod.item_keys(it) & REPO_SEEN)]
+miraxd_guid_only_miss = [it for it in miraxd_items
+                         if (it.get("guid") or "") not in REPO_SEEN]
+check("T12c live miraxd feed: 15 items, 0 new vs comss-club seen links",
+      len(miraxd_items) == 15 and len(miraxd_new) == 0,
+      f"items={len(miraxd_items)} new={len(miraxd_new)}")
+check("T12d guid-only dedup would miss all 15 miraxd items",
+      len(miraxd_guid_only_miss) == 15,
+      f"missed={len(miraxd_guid_only_miss)}")
+
+# (أ) عنصر بمعرّف جديد ورابط مبعوت أصلاً -> يُستبعد من الفحص
+botmod.save_json("seen.json", {"guids":
+      ["https://www.comss.ru/page.php?id=16682"], "last_check": None})
+_srcs = json.load(open(os.path.join(TMP, "sources.json"),
+                       encoding="utf-8"))
+_srcs["dup-source"] = {"adapter": "rss",
+                       "list_url": "https://dup.example.com/feed.xml",
+                       "base": "https://dup.example.com/",
+                       "template": "default"}
+json.dump(_srcs, open(os.path.join(TMP, "sources.json"), "w",
+                      encoding="utf-8"), ensure_ascii=False)
+dup_item = {"title": "MiniTool Video Converter",
+            "link": "https://www.comss.ru/page.php?id=16682",
+            "guid": "comss-16682", "date": "2026-12-07", "views": "",
+            "short_desc": "dup", "desc": "dup", "image": ""}
+_orig_build_feed = gf.build_feed
+
+
+def _fake_build_dup(key, out_path, sources=None):
+    return [dict(dup_item)] if key == "dup-source" else []
+
+
+gf.build_feed = _fake_build_dup
+api3 = FakeAPI()
+b3 = botmod.Bot(api3, env={"TELEGRAM_CHAT_ID": "111"})
+posted_dup = b3.check_and_post()
+check("T12e new guid + already-seen link is excluded from check",
+      posted_dup == 0 and not api3.sent,
+      f"posted={posted_dup} sent={len(api3.sent)}")
+gf.build_feed = _orig_build_feed
+
+# (ب/ج) /add بيسجّل بعد التجربة، والفحص اللي بعده بيبعت 0،
+# والخبر الجديد فعلاً (معرّف + رابط جديدين) بيتبعت
+api4 = FakeAPI()
+b4 = botmod.Bot(api4, env={})
+n4 = len(api4.sent)
+b4.handle_message(111, "/add https://news.example.com/ Seed Source")
+adds = api4.sent[n4:]
+trial_ok = any(s[0] in ("photo", "photo_file")
+               and "تجربة فورية" in s[-1]
+               and "Alpha News One" in s[-1] for s in adds)
+check("T12f /add trial still sends newest item first",
+      trial_ok, str([s[-1][:60] for s in adds if s[0] != "message"]))
+seen_after_add = json.load(open(os.path.join(TMP, "seen.json"),
+                                encoding="utf-8"))["guids"]
+check("T12g /add seeds the source's current items (links)",
+      all(f"https://news.example.com/p{i}" in seen_after_add
+          for i in (1, 2, 3)),
+      f"seen={len(seen_after_add)}")
+seed_items = [{"title": f"News {i}",
+               "link": f"https://news.example.com/p{i}",
+               "date": "2026-12-07", "views": "", "short_desc": "x",
+               "desc": "x", "image": ""} for i in (1, 2, 3)]
+
+
+def _fake_build_seed(key, out_path, sources=None):
+    return [dict(it) for it in seed_items] if key == "seed-source" else []
+
+
+gf.build_feed = _fake_build_seed
+b4b = botmod.Bot(FakeAPI(), env={"TELEGRAM_CHAT_ID": "111"})
+posted_seed = b4b.check_and_post()
+check("T12h check right after /add posts 0 for seeded items",
+      posted_seed == 0, f"posted={posted_seed}")
+new_item = {"title": "Delta News Four",
+            "link": "https://news.example.com/p4", "guid": "news-4",
+            "date": "2026-12-07", "views": "", "short_desc": "Fourth.",
+            "desc": "Fourth.", "image": ""}
+
+
+def _fake_build_seed_new(key, out_path, sources=None):
+    if key == "seed-source":
+        return [dict(it) for it in seed_items] + [dict(new_item)]
+    return []
+
+
+gf.build_feed = _fake_build_seed_new
+api5 = FakeAPI()
+b5 = botmod.Bot(api5, env={"TELEGRAM_CHAT_ID": "111"})
+posted_new = b5.check_and_post()
+check("T12i genuinely new item (new guid AND new link) still posts",
+      posted_new == 1
+      and any("Delta News Four" in s[-1] for s in api5.sent),
+      f"posted={posted_new}")
+gf.build_feed = _orig_build_feed
 
 print()
 print(f"TOTAL: {len(PASS)} passed, {len(FAIL)} failed")

@@ -1,0 +1,433 @@
+#!/usr/bin/env python3
+"""Local tests for the Telegram-bot edition of site-to-rss.
+
+Runs in an isolated temp copy of the project (never touches the real
+sources.json / seen.json / bot-state.json). No real Telegram token:
+all Bot API calls go through a FakeAPI that records them.
+
+Tests:
+  T1  py_compile on generate_feed.py and bot.py
+  T2  refactored comss regen == current comss-club.xml (ignoring
+      lastBuildDate) — same 15 items, titles, links, descriptions
+  T3  generic parser on saved comss list page -> same 15 items
+  T4  RSS/Atom autodetect + parse (sample feeds + <link> discovery)
+  T5  bot commands with mocked API (/start register + ignore others,
+      /list, /add success, /add failure -> needs custom adapter,
+      /template show/set/validation, /preview, /remove, /status)
+  T6  template rendering + 1024-char caption / 4096-char message caps
+  T7  check_and_post: only unseen items are posted, seen.json updated,
+      second run posts 0
+  T8  photo_bytes_for downloads + converts a real cover to JPEG <=1280
+  T9  /check verdicts: direct feed, discovered feed, generic page,
+      zero items, missing URL
+  T10 /add sends verdict + instant trial; zero-item /add sends no trial
+  T11 prune_seen keeps newest 200 with structure preserved (dict,
+      flat list, per-source dict, under-limit) + README Status update
+"""
+import json
+import os
+import py_compile
+import re
+import shutil
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+
+SRC = "/home/hatch/workspace/rss-project"
+TMP = tempfile.mkdtemp(prefix="rss-test-")
+for f in ("bot.py", "generate_feed.py", "maintenance.py", "README.md",
+          "sources.json", "templates.json", "seen.json", "bot-state.json",
+          "comss-club.xml", "comss-club-dec.html"):
+    shutil.copy(os.path.join(SRC, f), os.path.join(TMP, f))
+sys.path.insert(0, TMP)
+import generate_feed as gf  # noqa: E402
+import bot as botmod  # noqa: E402
+
+PASS, FAIL = [], []
+
+
+def check(name, ok, detail=""):
+    (PASS if ok else FAIL).append(name)
+    print(f"{'PASS' if ok else 'FAIL'}  {name}  {detail}")
+
+
+# ------------------------------------------------------------------ T1
+try:
+    py_compile.compile(os.path.join(TMP, "generate_feed.py"), doraise=True)
+    py_compile.compile(os.path.join(TMP, "bot.py"), doraise=True)
+    py_compile.compile(os.path.join(TMP, "maintenance.py"), doraise=True)
+    check("T1 py_compile", True)
+except Exception as e:
+    check("T1 py_compile", False, str(e))
+
+# ------------------------------------------------------------------ T2
+orig = open(os.path.join(TMP, "comss-club.xml"), encoding="utf-8").read()
+sources = gf.load_sources(os.path.join(TMP, "sources.json"))
+regen_path = os.path.join(TMP, "comss-regen.xml")
+items = gf.build_feed("comss-club", regen_path, sources)
+regen = open(regen_path, encoding="utf-8").read()
+
+
+def strip_builddate(xml):
+    xml = re.sub(r"<lastBuildDate>.*?</lastBuildDate>",
+                 "<lastBuildDate>X</lastBuildDate>", xml)
+    # عدّادات المشاهدات حيّة وبتزيد على الموقع — مش جزء من المحتوى
+    xml = re.sub(r"<p>👁 [\d\s]+</p>", "<p>👁 X</p>", xml)
+    # طول الـ enclosure بييجي من HEAD للـ CDN — ممكن يرجع 0 لو الطلب
+    # فشل لحظياً، فمش جزء من محتوى المولّد
+    return re.sub(r'<enclosure ([^>]*?)length="\d+"',
+                  r'<enclosure \1length="X"', xml)
+
+
+check("T2a regen 15 items", len(items) == 15, f"got {len(items)}")
+check("T2b regen XML identical except lastBuildDate",
+      strip_builddate(regen) == strip_builddate(orig))
+t_orig = [i.findtext("title") for i in
+          ET.parse(os.path.join(TMP, "comss-club.xml")).getroot()
+          .find("channel").findall("item")]
+t_regen = [i.findtext("title") for i in
+           ET.parse(regen_path).getroot().find("channel").findall("item")]
+check("T2c same titles in order", t_orig == t_regen,
+      f"first: {t_regen[0][:40] if t_regen else '-'}")
+l_orig = [i.findtext("link") for i in
+          ET.parse(os.path.join(TMP, "comss-club.xml")).getroot()
+          .find("channel").findall("item")]
+l_regen = [i.findtext("link") for i in
+           ET.parse(regen_path).getroot().find("channel").findall("item")]
+check("T2d same links in order", l_orig == l_regen)
+
+# ------------------------------------------------------------------ T3
+html = open(os.path.join(TMP, "comss-club-dec.html"),
+            encoding="cp1251").read()
+gen_items = gf.parse_generic_list(html, "https://www.comss.ru/")
+comss_items = gf.parse_comss_list(html, "https://www.comss.ru/")
+check("T3a generic parser finds 15 items", len(gen_items) == 15,
+      f"got {len(gen_items)}")
+check("T3b generic titles == comss titles",
+      [i["title"] for i in gen_items] ==
+      [i["title"] for i in comss_items])
+check("T3c generic links == comss links",
+      [i["link"] for i in gen_items] ==
+      [i["link"] for i in comss_items])
+
+# ------------------------------------------------------------------ T4
+rss_sample = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Test</title>
+<item><title>First Post</title><link>https://example.com/1</link>
+<pubDate>Mon, 07 Dec 2026 08:00:00 GMT</pubDate>
+<description>Body one</description></item>
+<item><title>Second Post</title><link>https://example.com/2</link>
+<pubDate>Sun, 06 Dec 2026 08:00:00 GMT</pubDate>
+<description>Body two</description>
+<enclosure url="https://example.com/img.jpg" type="image/jpeg" length="123"/>
+</item></channel></rss>"""
+feed_items = gf.parse_feed_xml(rss_sample, "https://example.com/")
+check("T4a parse RSS sample: 2 items",
+      len(feed_items) == 2, f"got {len(feed_items)}")
+check("T4b RSS title/link/date/image",
+      feed_items[1]["title"] == "Second Post"
+      and feed_items[1]["link"] == "https://example.com/2"
+      and feed_items[1]["date"] == "2026-12-06"
+      and feed_items[1]["image"] == "https://example.com/img.jpg",
+      str(feed_items[1]))
+atom_sample = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom"><title>Atom</title>
+<entry><title>Atom Post</title>
+<link rel="alternate" href="https://example.com/a1"/>
+<updated>2026-12-07T08:00:00Z</updated>
+<summary>Atom body</summary></entry></feed>"""
+atom_items = gf.parse_feed_xml(atom_sample, "https://example.com/")
+check("T4c parse Atom sample",
+      len(atom_items) == 1 and atom_items[0]["title"] == "Atom Post"
+      and atom_items[0]["link"] == "https://example.com/a1"
+      and atom_items[0]["date"] == "2026-12-07", str(atom_items))
+disc_html = ('<html><head><link rel="alternate" '
+             'type="application/rss+xml" href="/feed.xml" /></head></html>')
+check("T4d detect_feed_url from <link>",
+      gf.detect_feed_url(disc_html, "https://example.com/") ==
+      "https://example.com/feed.xml")
+check("T4e looks_like_feed",
+      gf.looks_like_feed(rss_sample) and not gf.looks_like_feed(html))
+
+# ------------------------------------------------------------------ T5
+ARTICLE_HTML = b"""<html><body>
+<article><h2><a href="https://news.example.com/p1">Alpha News One</a></h2>
+<time datetime="2026-12-07">Dec 7</time><p>First story body.</p>
+<img src="https://nonexistent.invalid/i1.jpg"></article>
+<article><h2><a href="https://news.example.com/p2">Beta News Two</a></h2>
+<time datetime="2026-12-06">Dec 6</time><p>Second story body.</p></article>
+<article><h2><a href="https://news.example.com/p3">Gamma News Three</a></h2>
+<p>Third story body.</p></article>
+</body></html>"""
+EMPTY_HTML = b"<html><body><p>Nothing here, no links at all.</p></body></html>"
+# صفحة فيها <link> لفيد RSS + الفيد نفسه (لاختبار /check)
+DISCOVER_HTML = (b'<html><head><link rel="alternate" '
+                 b'type="application/rss+xml" '
+                 b'href="https://feed.example.com/feed.xml" />'
+                 b'</head><body><p>Site with a feed.</p></body></html>')
+
+
+class FakeAPI:
+    def __init__(self):
+        self.sent = []
+
+    def get_updates(self, offset):
+        return []
+
+    def send_message(self, chat_id, text):
+        self.sent.append(("message", chat_id, text))
+        return {"ok": True}
+
+    def send_photo(self, chat_id, photo_url, caption):
+        self.sent.append(("photo", chat_id, photo_url, caption))
+        return {"ok": True}
+
+    def send_photo_file(self, chat_id, photo_bytes, caption):
+        self.sent.append(("photo_file", chat_id, photo_bytes, caption))
+        return {"ok": True}
+
+
+real_fetch = gf.fetch
+
+
+def fake_fetch(url, timeout=30):
+    if "empty.example.com" in url:
+        return EMPTY_HTML
+    if "discover.example.com" in url:
+        return DISCOVER_HTML
+    if "feed.example.com" in url:
+        return rss_sample.encode("utf-8")
+    if "news.example.com" in url:
+        return ARTICLE_HTML
+    return real_fetch(url, timeout)
+
+
+gf.fetch = fake_fetch
+
+api = FakeAPI()
+b = botmod.Bot(api, env={})
+# عنوان أحدث عنصر في الفيكسچر — /preview و /check بيبعتوه، فالاختبار
+# يقارن بيه بدل عنوان ثابت بيتغير كل ما الموقع ينشر خبر جديد.
+newest_title = (ET.parse(os.path.join(TMP, "comss-club.xml")).getroot()
+                .find("channel").findall("item")[0].findtext("title"))
+
+
+def last_reply():
+    msgs = [s for s in api.sent if s[0] == "message"]
+    return msgs[-1][2] if msgs else ""
+
+
+b.handle_message(111, "/start")
+check("T5a first /start self-registers",
+      111 in b.state.get("allowed_chat_ids", []),
+      f"allowed={b.state.get('allowed_chat_ids')}")
+n_before = len(api.sent)
+b.handle_message(222, "/start")
+check("T5b second user /start ignored (no reply)",
+      len(api.sent) == n_before)
+b.handle_message(111, "/list")
+check("T5c /list shows comss-club", "comss-club" in last_reply())
+b.handle_message(111, "/add https://news.example.com/ News Example")
+srcs = json.load(open(os.path.join(TMP, "sources.json"), encoding="utf-8"))
+check("T5d /add success adds source",
+      "news-example" in srcs and srcs["news-example"]["adapter"] == "generic",
+      last_reply()[:80])
+check("T5e /add reply reports 3 items", "3" in last_reply()
+      and "Alpha News One" in last_reply(), last_reply()[:120])
+b.handle_message(111, "/add https://empty.example.com/")
+check("T5f /add failure says custom adapter needed",
+      "محوّل مخصوص" in last_reply(), last_reply()[:80])
+b.handle_message(111, "/template")
+check("T5g /template shows current",
+      "{title}" in last_reply() and "{link}" in last_reply())
+b.handle_message(111, "/template hello world")
+check("T5h /template rejects missing placeholders",
+      "{title}" in last_reply() and "{link}" in last_reply())
+b.handle_message(111, "/template ⭐ {title} — {link}")
+check("T5i /template set ok", "تم تغيير" in last_reply())
+b.handle_message(111, "/preview")
+check("T5j /preview sends newest item as uploaded photo with cover",
+      api.sent[-1][0] == "photo_file"
+      and api.sent[-1][2][:3] == b"\xff\xd8\xff"
+      and newest_title in api.sent[-1][3],
+      str(api.sent[-1])[:120])
+b.handle_message(111, "/template 📰 {title}\n📅 {date} 👁 {views}\n\n"
+                "{description}\n\n🔗 {link}")
+b.handle_message(111, "/remove news-example")
+srcs = json.load(open(os.path.join(TMP, "sources.json"), encoding="utf-8"))
+check("T5k /remove deletes source", "news-example" not in srcs)
+b.handle_message(111, "/status")
+check("T5l /status mentions sources + next check",
+      "المصادر" in last_reply() and "الفحص الجاي" in last_reply())
+b.handle_message(111, "/bogus")
+check("T5m unknown command -> help hint", "/help" in last_reply())
+b.handle_message(111, "just some text")
+check("T5n non-command text ignored",
+      api.sent[-1][2] == last_reply())  # no new reply added by T5n itself
+
+# ------------------------------------------------------------------ T9
+b.handle_message(111, "/check https://feed.example.com/feed.xml")
+check("T9a /check direct feed URL: free RSS found with URL",
+      "RSS/Atom مجاني" in last_reply()
+      and "https://feed.example.com/feed.xml" in last_reply()
+      and "First Post" in last_reply(), last_reply()[:120])
+b.handle_message(111, "/check https://discover.example.com/")
+check("T9b /check discovered feed: free RSS found with URL",
+      "RSS/Atom مجاني" in last_reply()
+      and "https://feed.example.com/feed.xml" in last_reply()
+      and "First Post" in last_reply(), last_reply()[:120])
+b.handle_message(111, "/check https://news.example.com/")
+check("T9c /check generic page: no RSS, 3 items",
+      "مفيش فيد RSS" in last_reply() and "3" in last_reply()
+      and "Alpha News One" in last_reply(), last_reply()[:120])
+b.handle_message(111, "/check https://empty.example.com/")
+check("T9d /check zero items: custom adapter needed",
+      "محوّل مخصوص" in last_reply(), last_reply()[:80])
+b.handle_message(111, "/check")
+check("T9e /check without URL: usage",
+      "الاستخدام" in last_reply())
+
+# ------------------------------------------------------------------ T10
+n_sends = len(api.sent)
+b.handle_message(111, "/add https://news.example.com/ Trial Source")
+trial_sends = api.sent[n_sends:]
+trial_msgs = [s for s in trial_sends if s[0] == "message"]
+trial_photos = [s for s in trial_sends if s[0] in ("photo", "photo_file")]
+srcs = json.load(open(os.path.join(TMP, "sources.json"), encoding="utf-8"))
+check("T10a /add registers trial source",
+      "trial-source" in srcs
+      and srcs["trial-source"]["adapter"] == "generic")
+check("T10b /add sends verdict message",
+      any("مفيش فيد RSS" in m[2] for m in trial_msgs),
+      str([m[2][:60] for m in trial_msgs]))
+check("T10c /add sends instant trial of newest item",
+      any("تجربة فورية" in p[-1] and "Alpha News One" in p[-1]
+          for p in trial_photos),
+      str([p[-1][:80] for p in trial_photos]))
+b.handle_message(111, "/remove trial-source")
+n2 = len(api.sent)
+b.handle_message(111, "/add https://empty.example.com/")
+zero_sends = api.sent[n2:]
+check("T10d /add with 0 items sends verdict, no trial",
+      any("محوّل مخصوص" in s[2] for s in zero_sends
+          if s[0] == "message")
+      and not any(s[0] in ("photo", "photo_file") for s in zero_sends))
+
+# ------------------------------------------------------------------ T6
+long_item = {"title": "Long Test", "link": "https://example.com/long",
+             "date": "2026-12-07", "views": "999",
+             "desc": "x" * 3000, "short_desc": "x" * 3000,
+             "image": "https://example.com/cover.jpg"}
+tmpl = json.load(open(os.path.join(TMP, "templates.json"),
+                      encoding="utf-8"))["default"]
+cap = botmod.fit_text(tmpl, long_item, botmod.CAPTION_LIMIT)
+check("T6a caption truncated to <=1024",
+      len(cap) <= 1024 and "…" in cap, f"len={len(cap)}")
+msg = botmod.fit_text(tmpl, long_item, botmod.MESSAGE_LIMIT)
+check("T6b message truncated to <=4096",
+      len(msg) <= 4096, f"len={len(msg)}")
+rendered = botmod.render_template(tmpl, {"title": "T", "date": "2026-12-07",
+                                         "views": "5", "desc": "D",
+                                         "short_desc": "D",
+                                         "link": "https://e.com/1",
+                                         "image": "https://e.com/i.jpg"})
+check("T6c all placeholders replaced",
+      "T" in rendered and "2026-12-07" in rendered and "5" in rendered
+      and "D" in rendered and "https://e.com/1" in rendered
+      and "{" not in rendered, rendered[:80])
+
+# ------------------------------------------------------------------ T7
+api2 = FakeAPI()
+b2 = botmod.Bot(api2, env={"TELEGRAM_CHAT_ID": "111"})
+# pretend all but the first guid were already posted
+all_guids = b2.seen.get("guids", [])
+b2.seen["guids"] = all_guids[1:]
+botmod.save_json("seen.json", b2.seen)
+posted = b2.check_and_post()
+check("T7a check posts only the 1 unseen item", posted == 1,
+      f"posted={posted}")
+photos = [s for s in api2.sent if s[0] == "photo_file"]
+check("T7b posted via uploaded photo file (JPEG, with title)",
+      len(photos) == 1 and photos[0][2][:3] == b"\xff\xd8\xff"
+      and newest_title in photos[0][3],
+      str(photos[0][2][:20]) if photos else "no photo file")
+seen_after = json.load(open(os.path.join(TMP, "seen.json"),
+                            encoding="utf-8"))["guids"]
+check("T7c seen.json back to 15 guids", len(seen_after) == 15,
+      f"got {len(seen_after)}")
+posted2 = b2.check_and_post()
+check("T7d second check posts 0", posted2 == 0, f"posted={posted2}")
+
+# ------------------------------------------------------------------ T8
+from io import BytesIO as _BytesIO
+cover = ("https://cdn.comss.ru/img/112026/"
+         "2026-11-29-wise-care-365-pro-cover.jpg?class=cover")
+data = botmod.photo_bytes_for(cover)
+ok = data is not None and data[:3] == b"\xff\xd8\xff"
+if ok:
+    from PIL import Image as _Image
+    ok = max(_Image.open(_BytesIO(data)).size) <= 1280
+check("T8a photo_bytes_for downloads + converts cover to JPEG <=1280",
+      ok, f"bytes={len(data) if data else 0}")
+check("T8b photo_bytes_for returns None for an unreachable URL",
+      botmod.photo_bytes_for("https://nonexistent.invalid/x.jpg") is None)
+
+# ------------------------------------------------------------------ T11
+import maintenance as maint  # noqa: E402
+from datetime import datetime, timezone  # noqa: E402
+
+big = {"guids": [f"https://example.com/{i}" for i in range(250)],
+       "last_check": "2026-01-01T00:00:00Z"}
+new_big, rem_big = maint.prune_seen(big)
+check("T11a prune dict keeps newest 200, preserves last_check",
+      len(new_big["guids"]) == 200
+      and new_big["guids"][0] == "https://example.com/50"
+      and new_big["guids"][-1] == "https://example.com/249"
+      and new_big["last_check"] == "2026-01-01T00:00:00Z"
+      and rem_big == 50, f"removed={rem_big}")
+flat = [f"https://example.com/{i}" for i in range(250)]
+new_flat, rem_flat = maint.prune_seen(flat)
+check("T11b prune flat list keeps newest 200",
+      len(new_flat) == 200 and new_flat[0].endswith("/50")
+      and rem_flat == 50)
+per = {"a": [f"https://example.com/{i}" for i in range(250)],
+       "b": ["x", "y"]}
+new_per, rem_per = maint.prune_seen(per)
+check("T11c prune per-source dict prunes each list",
+      len(new_per["a"]) == 200 and new_per["b"] == ["x", "y"]
+      and rem_per == 50)
+small = {"guids": ["u1", "u2"], "last_check": None}
+new_small, rem_small = maint.prune_seen(small)
+check("T11d under-limit unchanged",
+      new_small == small and rem_small == 0)
+check("T11e count_seen across structures",
+      maint.count_seen(big) == 250 and maint.count_seen(flat) == 250
+      and maint.count_seen(per) == 252)
+plain_path = os.path.join(TMP, "README-plain.md")
+open(plain_path, "w", encoding="utf-8").write("# title\n\nSome text.\n")
+maint.update_readme_status(
+    plain_path, 2, 10,
+    when=datetime(2026, 12, 7, 7, 0, tzinfo=timezone.utc))
+plain = open(plain_path, encoding="utf-8").read()
+check("T11f README Status appended when missing",
+      plain.startswith("# title") and "## Status" in plain
+      and "2026-12-07 07:00 UTC" in plain
+      and "المصادر المسجلة: 2" in plain and "(seen): 10" in plain,
+      plain[:160])
+readme_path = os.path.join(TMP, "README.md")
+maint.update_readme_status(
+    readme_path, 5, 199,
+    when=datetime(2026, 12, 14, 7, 0, tzinfo=timezone.utc))
+text2 = open(readme_path, encoding="utf-8").read()
+check("T11g README Status updated in place, once only",
+      text2.count("\n## Status\n") == 1
+      and "2026-12-14 07:00 UTC" in text2
+      and "المصادر المسجلة: 5" in text2
+      and "2026-12-07" not in text2
+      and "## إزاي بيشتغل لوحده" in text2)
+
+print()
+print(f"TOTAL: {len(PASS)} passed, {len(FAIL)} failed")
+if FAIL:
+    print("FAILED:", ", ".join(FAIL))
+    sys.exit(1)

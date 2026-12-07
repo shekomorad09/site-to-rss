@@ -1,0 +1,37 @@
+name: Check feeds and notify
+
+on:
+  schedule:
+    # مرتين في اليوم: 06:00 و 18:00 UTC = 08:00 و 20:00 بتوقيت القاهرة
+    - cron: "0 6 * * *"
+    - cron: "0 18 * * *"
+  workflow_dispatch: # تشغيل يدوي من زر Run workflow
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Generate feeds and post new items
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ALLOWED_CHAT_IDS: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python3 bot.py --check
+      - name: Commit changes
+        run: |
+          git config user.name "site-to-rss bot"
+          git config user.email "actions@github.com"
+          git add -A
+          git diff --cached --quiet && exit 0
+          git commit -m "Check feeds: $(date -u +%Y-%m-%dT%H:%M)"
+          git pull --rebase origin main || { git rebase --abort; echo "rebase conflict, skipping push"; exit 0; }
+          git push

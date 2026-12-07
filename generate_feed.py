@@ -2,11 +2,12 @@
 """site-to-rss — حوّل أي قسم في موقع بيتحدّث يومياً إلى رابط RSS بالصور.
 
 المصادر معرّفة في sources.json (مش جوه الكود):
-    كل مصدر: اسم + رابط القسم + نوع المحوّل (comss / generic / rss)
-    + القالب بتاعه من templates.json.
+    كل مصدر: اسم + رابط القسم + نوع المحوّل (comss / giveaway /
+    generic / rss) + القالب بتاعه من templates.json.
 
 المحوّلات:
     comss   — قراءة مخصوصة لـ comss.ru (نفس الإخراج القديم بالظبط).
+    giveaway — بطاقة عرض اليوم الواحدة في giveawayoftheday.com.
     generic — (أ) لو الموقع عنده RSS/Atom معلن في <link> بيستخدمه؛
               (ب) غير كده قارئ HTML عام (article / بطاقات / عناوين).
               لو مفيش ولا عنصر بيرجع قايمة فاضية، والمعنى: الموقع ده
@@ -90,7 +91,8 @@ def normalize_date(s):
     except (ValueError, TypeError):
         pass
     for fmt in ("%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y", "%Y/%m/%d",
-                "%d %b %Y", "%d %B %Y", "%Y-%m-%dT%H:%M:%S",
+                "%d %b %Y", "%d %B %Y", "%B %d, %Y", "%b %d, %Y",
+                "%Y-%m-%dT%H:%M:%S",
                 "%Y-%m-%dT%H:%M:%SZ", "%a, %d %b %Y %H:%M:%S %Z",
                 "%a, %d %b %Y %H:%M:%S GMT"):
         try:
@@ -160,6 +162,70 @@ def enrich_comss(item, polite_sleep=0.4):
     m = re.search(r'og:image" content="([^"]*)"', html)
     if m:
         item["image"] = htmlmod.unescape(m.group(1))
+    time.sleep(polite_sleep)
+    return item
+
+
+def parse_giveaway_list(html, base):
+    """الصفحة الرئيسية في giveawayoftheday.com: بطاقة عرض اليوم الواحدة
+    في div.col1.giveaway_day — عنوان + رابط + تاريخ + وصف + سعر قديم
+    + صورة. عنصر واحد بس في اليوم، وبيتغيّر كل يوم.
+    (ملحوظة: فيه بلوك تاني اسمه giveaway_day للعرض الطويل
+    Exclusive — مش هو المطلوب، فالمطابقة على col1 حصراً.)"""
+    m = re.search(r'<div class="col1 giveaway_day\b', html)
+    if not m:
+        return []
+    seg = html[m.start():m.start() + 6000]
+    m_title = re.search(
+        r'<div class="giveaway_title">\s*<a href="([^"]+)">([^<]+)</a>',
+        seg)
+    if not m_title:
+        return []
+    link = urljoin(base, htmlmod.unescape(m_title.group(1)))
+    title = clean_text(m_title.group(2))
+    m_img = re.search(
+        r'<div class="giveaway_img">\s*<img[^>]+src="([^"]+)"', seg)
+    img = ""
+    if m_img:
+        img = urljoin(base, htmlmod.unescape(m_img.group(1)))
+    m_date = re.search(r'<div class="giveaway_date">([^<]+)</div>', seg)
+    date = normalize_date(m_date.group(1)) if m_date else ""
+    m_desc = re.search(r'<div class="giveaway_descr">([^<]*)</div>', seg)
+    desc = clean_text(m_desc.group(1)) if m_desc else ""
+    m_price = re.search(r'<div class="old_price">([^<]+)</div>', seg)
+    price = clean_text(m_price.group(1)) if m_price else ""
+    if price:
+        desc = (f"{desc} (was {price} — free today)" if desc
+                else f"Free today (was {price})")
+    return [{
+        "link": link,
+        "guid": link,
+        "title": title,
+        "icon": img,
+        "image": img,
+        "date": date,
+        "views": "",
+        "short_desc": desc,
+        "desc": desc,
+    }]
+
+
+def enrich_giveaway(item, polite_sleep=0.4):
+    """صفحة العرض: الوصف الكامل (meta description) + صورة الغلاف
+    (og:image)؛ لو مفيش og:image تتساب صورة البطاقة."""
+    try:
+        html = decode_html(fetch(item["link"]))
+    except Exception as e:
+        print(f"  ! detail failed {item['link']}: {e}")
+        return item
+    m = re.search(r'<meta name="description" content="([^"]*)"', html)
+    if m:
+        item["desc"] = htmlmod.unescape(m.group(1)).strip()
+    m = re.search(r'og:image" content="([^"]*)"', html)
+    if m:
+        item["image"] = htmlmod.unescape(m.group(1))
+    elif item.get("icon"):
+        item["image"] = item["icon"]
     time.sleep(polite_sleep)
     return item
 
@@ -338,6 +404,8 @@ def enrich_generic(item, polite_sleep=0.4):
 
 ADAPTERS = {
     "comss": {"parse_list": parse_comss_list, "enrich": enrich_comss},
+    "giveaway": {"parse_list": parse_giveaway_list,
+                 "enrich": enrich_giveaway},
     "generic": {"parse_list": parse_generic_list,
                 "enrich": enrich_generic},
     "rss": {"parse_list": parse_feed_xml, "enrich": enrich_generic},
@@ -352,6 +420,8 @@ def fetch_items(key, src):
         return parse_feed_xml(html, src["base"]), "rss-feed"
     if adapter == "comss":
         return parse_comss_list(html, src["base"]), "comss"
+    if adapter == "giveaway":
+        return parse_giveaway_list(html, src["base"]), "giveaway"
     feed_url = detect_feed_url(html, src["base"])
     if feed_url:
         try:

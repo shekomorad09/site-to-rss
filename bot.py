@@ -283,7 +283,10 @@ class Bot:
     def cmd_help(self, chat_id):
         self.reply(chat_id,
                    "أوامر البوت:\n"
-                   "/add <رابط القسم> [اسم] — إضافة موقع جديد\n"
+                   "/add <رابط القسم> [اسم] — إضافة موقع جديد + فحص "
+                   "تلقائي وتجربة فورية لأول خبر\n"
+                   "/check <رابط> — افحص موقع من غير ما تضيفه: عنده "
+                   "فيد RSS مجاني ولا لأ، وهيتحوّل إزاي\n"
                    "/list — المواقع المسجلة\n"
                    "/remove <المفتاح> — مسح موقع\n"
                    "/template — عرض القالب الحالي\n"
@@ -309,6 +312,72 @@ class Bot:
                          f"  الفيد: {PAGES_BASE}/{key}.xml")
         self.reply(chat_id, "\n".join(lines))
 
+    # -- فحص الرابط (مشترك بين /check و /add) -------------------------
+    def check_url(self, url):
+        """Fetch + detect, same logic fetch_items uses.
+        Returns (items, how, feed_url); how in {"rss-feed",
+        "rss-discovered", "generic-html"}. Raises on fetch failure."""
+        html = gf.decode_html(gf.fetch(url))
+        parsed = urlparse(url)
+        base = f"{parsed.scheme}://{parsed.netloc}/"
+        if gf.looks_like_feed(html):
+            return gf.parse_feed_xml(html, base), "rss-feed", url
+        feed_url = gf.detect_feed_url(html, base)
+        if feed_url:
+            try:
+                feed_html = gf.decode_html(gf.fetch(feed_url))
+                found = gf.parse_feed_xml(feed_html, base)
+                if found:
+                    return found, "rss-discovered", feed_url
+            except Exception:
+                pass
+        return gf.parse_generic_list(html, base), "generic-html", None
+
+    def verdict_text(self, items, how, feed_url):
+        """Arabic verdict for a check: free RSS found / generic HTML /
+        custom adapter needed. Never claims an RSS feed exists unless
+        detection actually found one."""
+        if not items:
+            return ("الموقع ده محتاج محوّل مخصوص.\n"
+                    "جرّبت: فيد RSS معلن (مفيش) + قارئ HTML عام "
+                    "(طلع 0 عناصر).\n"
+                    "ابعت الرابط لدان وهو يكتبله محوّل قراءة.")
+        first = items[0]["title"]
+        if how in ("rss-feed", "rss-discovered"):
+            return (f"الموقع ده عنده فيد RSS/Atom مجاني ✅\n"
+                    f"رابط الفيد: {feed_url}\n"
+                    f"لقيت {len(items)} عنصر — أولهم: {first}")
+        return (f"مفيش فيد RSS معلن — هيتحوّل بقارئ HTML العام.\n"
+                f"لقيت {len(items)} عنصر — أولهم: {first}")
+
+    def send_trial(self, chat_id, item):
+        """Instant trial: newest item through the normal post path
+        (title + description + link + photo), labelled as a trial so
+        the user can review whether it serves the requested part.
+        The item is NOT marked seen — it is a preview, not a delivery."""
+        item = dict(item)
+        gf.enrich_generic(item)
+        header = "تجربة فورية — دي عينة من اللي هيوصلك من المصدر ده:\n\n"
+        img = item.get("image") or item.get("icon") or ""
+        limit = CAPTION_LIMIT - len(header) if img else MESSAGE_LIMIT
+        text = header + fit_text(self.templates["default"], item, limit)
+        send_with_photo(self.api, chat_id, img, text)
+
+    def cmd_check(self, chat_id, args):
+        if not args:
+            self.reply(chat_id, "الاستخدام: /check <رابط>")
+            return
+        url = args[0]
+        if not url.startswith(("http://", "https://")):
+            self.reply(chat_id, "الرابط لازم يبدأ بـ http:// أو https://")
+            return
+        try:
+            items, how, feed_url = self.check_url(url)
+        except Exception as e:
+            self.reply(chat_id, f"مقدرتش أوصل للرابط: {e}")
+            return
+        self.reply(chat_id, self.verdict_text(items, how, feed_url))
+
     def cmd_add(self, chat_id, args):
         if not args:
             self.reply(chat_id, "الاستخدام: /add <رابط القسم> [اسم]")
@@ -319,36 +388,19 @@ class Bot:
             self.reply(chat_id, "الرابط لازم يبدأ بـ http:// أو https://")
             return
         try:
-            html = gf.decode_html(gf.fetch(url))
+            items, how, feed_url = self.check_url(url)
         except Exception as e:
             self.reply(chat_id, f"مقدرتش أوصل للرابط: {e}")
             return
+        if not items:
+            self.reply(chat_id, self.verdict_text(items, how, feed_url))
+            return
+        adapter = "rss" if how in ("rss-feed", "rss-discovered") \
+            else "generic"
         parsed = urlparse(url)
         base = f"{parsed.scheme}://{parsed.netloc}/"
-        adapter, items, how = "generic", [], "generic-html"
-        if gf.looks_like_feed(html):
-            items = gf.parse_feed_xml(html, base)
-            adapter, how = "rss", "rss-feed"
-        else:
-            feed_url = gf.detect_feed_url(html, base)
-            if feed_url:
-                try:
-                    feed_html = gf.decode_html(gf.fetch(feed_url))
-                    found = gf.parse_feed_xml(feed_html, base)
-                    if found:
-                        items, adapter, how = found, "rss", "rss-discovered"
-                        url = feed_url
-                except Exception:
-                    pass
-            if not items:
-                items = gf.parse_generic_list(html, base)
-        if not items:
-            self.reply(chat_id,
-                       "الموقع ده محتاج محوّل مخصوص.\n"
-                       "جرّبت: فيد RSS معلن (مفيش) + قارئ HTML عام "
-                       "(طلع 0 عناصر).\n"
-                       "ابعت الرابط لدان وهو يكتبله محوّل قراءة.")
-            return
+        if how == "rss-discovered":
+            url = feed_url
         key = slugify(name) or slugify(parsed.netloc + parsed.path)
         n = 2
         base_key = key
@@ -375,6 +427,8 @@ class Bot:
                    f"لقيت {len(items)} عنصر — أولهم: {items[0]['title']}\n"
                    f"الفيد هيظهر بعد أول فحص: {PAGES_BASE}/{key}.xml\n"
                    f"أو شغّل /run دلوقتي.")
+        self.reply(chat_id, self.verdict_text(items, how, feed_url))
+        self.send_trial(chat_id, items[0])
 
     def cmd_remove(self, chat_id, args):
         if not args:
@@ -482,6 +536,8 @@ class Bot:
             self.cmd_list(chat_id)
         elif cmd == "/add":
             self.cmd_add(chat_id, args)
+        elif cmd == "/check":
+            self.cmd_check(chat_id, args)
         elif cmd == "/remove":
             self.cmd_remove(chat_id, args)
         elif cmd == "/template":

@@ -334,8 +334,17 @@ class Bot:
             self.reply(chat_id,
                        "مفيش عناصر لسه — شغّل /run الأول.")
             return
-        self.reply(chat_id, "معاينة بالقالب الحالي:\n\n" +
-                   fit_text(self.templates["default"], item, MESSAGE_LIMIT))
+        header = "معاينة بالقالب الحالي:\n\n"
+        img = item.get("image") or ""
+        limit = CAPTION_LIMIT - len(header) if img else MESSAGE_LIMIT
+        text = header + fit_text(self.templates["default"], item, limit)
+        if img:
+            try:
+                self.api.send_photo(chat_id, img, text)
+                return
+            except Exception as e:
+                print(f"  ! preview sendPhoto failed ({e}), falling back to text")
+        self.reply(chat_id, text)
 
     def _newest_item(self):
         import xml.etree.ElementTree as ET

@@ -1,0 +1,32 @@
+name: Weekly maintenance
+
+on:
+  schedule:
+    # كل أحد 07:00 UTC — تنظيف السجل وتحديث حالة المشروع
+    - cron: "0 7 * * 0"
+  workflow_dispatch: # تشغيل يدوي من زر Run workflow
+
+permissions:
+  contents: write
+
+jobs:
+  maintenance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Prune seen.json and refresh README status
+        run: python3 maintenance.py
+      - name: Commit changes
+        run: |
+          git config user.name "site-to-rss bot"
+          git config user.email "actions@github.com"
+          git add -A
+          git diff --cached --quiet && exit 0
+          git commit -m "chore: weekly maintenance (prune seen + status)"
+          git pull --rebase origin main || { git rebase --abort; echo "rebase conflict, skipping push"; exit 0; }
+          git push

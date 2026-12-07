@@ -31,6 +31,13 @@ Tests:
       item (title/link/date/image/price), fetch_items routes the
       giveaway adapter, repeat fetch posts 0 under dedup, a different
       day's card posts 1, no card -> 0 items
+  T14 inline-button menu: /start + /menu show the 8-button keyboard;
+      callbacks route (list/preview/status/help/remove with source
+      buttons); add/check pending input persisted in bot-state.json
+      and consumed by the next text message; /cancel and any other
+      command clear pending; 🔧 adapter request records url + photo
+      file_id in adapter-requests.json; unknown callback answered
+      safely; poll loop handles callback_query + photo updates
 """
 import json
 import os
@@ -183,8 +190,17 @@ class FakeAPI:
     def get_updates(self, offset):
         return []
 
-    def send_message(self, chat_id, text):
-        self.sent.append(("message", chat_id, text))
+    def send_message(self, chat_id, text, reply_markup=None):
+        # reply_markup recorded only when present, so plain messages
+        # keep the old 3-tuple shape ("message", chat, text).
+        if reply_markup is None:
+            self.sent.append(("message", chat_id, text))
+        else:
+            self.sent.append(("message", chat_id, text, reply_markup))
+        return {"ok": True}
+
+    def answer_callback_query(self, callback_query_id, text=None):
+        self.sent.append(("callback", callback_query_id, text))
         return {"ok": True}
 
     def send_photo(self, chat_id, photo_url, caption):
@@ -640,6 +656,192 @@ check("T13g different day card: 1 new item",
       and next_items[0]["link"] == "https://www.giveawayoftheday.com/"
       "another-app-2-0/",
       str(next_items[0] if next_items else None))
+
+# ------------------------------------------------------------------ T14
+# قايمة الأزرار: /start و /menu بيبعتوا الكيبورد، والـ callbacks
+# بتوصل لمنطق الأوامر الموجود؛ والإدخال المنتظر (لينك بعد ➕/🔍،
+# ولينك+صورة+تعليق بعد 🔧) بيتحفظ في bot-state.json فبيعدّي بين
+# تشغيلات الـ poll.
+
+
+def _cb(cb_id, data, chat=111):
+    return {"id": cb_id, "data": data, "from": {"id": chat},
+            "message": {"chat": {"id": chat}, "message_id": 9}}
+
+
+def _menu_data(msg_tuple):
+    kb = msg_tuple[3] if len(msg_tuple) > 3 else None
+    kb = kb or {}
+    return [b["callback_data"] for row in kb.get("inline_keyboard", [])
+            for b in row]
+
+
+def _msgs(api_obj):
+    return [s for s in api_obj.sent if s[0] == "message"]
+
+
+MENU_ALL = {"menu:add", "menu:check", "menu:adapter", "menu:list",
+            "menu:preview", "menu:status", "menu:remove", "menu:help"}
+
+b.handle_message(111, "/start")
+check("T14a /start shows the 8-button menu keyboard",
+      set(_menu_data(_msgs(api)[-1])) == MENU_ALL,
+      str(_menu_data(_msgs(api)[-1])))
+b.handle_message(111, "/menu")
+check("T14b /menu shows the same keyboard",
+      set(_menu_data(_msgs(api)[-1])) == MENU_ALL)
+
+b.handle_callback(_cb("c-list", "menu:list"))
+check("T14c1 menu:list routes to /list + callback answered",
+      "المصادر" in last_reply()
+      and ("callback", "c-list", None) in api.sent)
+b.handle_callback(_cb("c-prev", "menu:preview"))
+check("T14c2 menu:preview sends newest item as photo",
+      api.sent[-1][0] == "photo_file"
+      and newest_title in api.sent[-1][3])
+b.handle_callback(_cb("c-status", "menu:status"))
+check("T14c3 menu:status routes to /status",
+      "المصادر" in last_reply() and "الفحص الجاي" in last_reply())
+b.handle_callback(_cb("c-help", "menu:help"))
+check("T14c4 menu:help routes to /help",
+      "/add" in last_reply() and "محول مخصوص" in last_reply())
+
+# (د) ➕: انتظار لينك، وبعدين رسالة نصية بالرابط بتشغّل /add كاملاً
+b.handle_callback(_cb("c-add", "menu:add"))
+pend = b.state.get("pending", {}).get("111", {})
+check("T14d1 menu:add sets pending + asks for the link",
+      pend.get("kind") == "add" and "ابعت لينك" in last_reply())
+n_add = len(api.sent)
+b.handle_message(111, "https://news.example.com/ Pending News")
+add_sends = api.sent[n_add:]
+srcs = json.load(open(os.path.join(TMP, "sources.json"), encoding="utf-8"))
+check("T14d2 pending URL runs /add (registers + verdict + trial)",
+      "pending-news" in srcs
+      and any("مفيش فيد RSS" in s[2] for s in add_sends
+              if s[0] == "message")
+      and any(s[0] in ("photo", "photo_file")
+              and "تجربة فورية" in s[-1]
+              and "Alpha News One" in s[-1] for s in add_sends),
+      str([s[2][:50] if s[0] == "message" else s[0]
+           for s in add_sends]))
+check("T14d3 pending cleared after the add runs",
+      b.state.get("pending", {}).get("111") is None)
+b.handle_message(111, "/remove pending-news")
+
+# (هـ) 🔍: الانتظار بيتحفظ في bot-state.json وبيعدّي إعادة تحميل
+b.handle_callback(_cb("c-check", "menu:check"))
+disk_state = json.load(open(os.path.join(TMP, "bot-state.json"),
+                            encoding="utf-8"))
+check("T14e1 menu:check pending persisted in bot-state.json",
+      disk_state.get("pending", {}).get("111", {}).get("kind") == "check")
+api_reload = FakeAPI()
+b_reload = botmod.Bot(api_reload, env={})
+check("T14e2 pending survives a fresh Bot instance (next poll run)",
+      b_reload._pending(111) is not None
+      and b_reload._pending(111).get("kind") == "check")
+b_reload.handle_message(111, "https://news.example.com/")
+check("T14e3 pending URL runs /check verdict",
+      any("مفيش فيد RSS" in s[2] and "Alpha News One" in s[2]
+          for s in api_reload.sent if s[0] == "message"))
+check("T14e4 pending cleared after the check runs",
+      b_reload.state.get("pending", {}).get("111") is None)
+
+# (و) الإلغاء: /cancel وأي أمر تاني بيلغوا الانتظار
+b.handle_callback(_cb("c-add2", "menu:add"))
+b.handle_message(111, "/cancel")
+check("T14f1 /cancel clears pending",
+      b.state.get("pending", {}).get("111") is None
+      and "اتلغى" in last_reply())
+b.handle_callback(_cb("c-add3", "menu:add"))
+b.handle_message(111, "/list")
+check("T14f2 another command clears pending + runs normally",
+      b.state.get("pending", {}).get("111") is None
+      and "المصادر" in last_reply())
+b.handle_callback(_cb("c-cancel", "menu:cancel"))
+check("T14f3 cancel button answers + confirms",
+      ("callback", "c-cancel", None) in api.sent
+      and "اتلغى" in last_reply())
+
+# (ز) 🔧: طلب محول مخصوص — لينك نصي + صورة، بيتسجل في
+# adapter-requests.json، والرد بيقول بصراحة إن البوت مش بيبني المحولات
+b.handle_callback(_cb("c-ad", "menu:adapter"))
+check("T14g1 menu:adapter sets pending + honest prompt",
+      b._pending(111) is not None
+      and b._pending(111).get("kind") == "adapter"
+      and "محول مخصوص" in last_reply()
+      and "مش بيبني المحولات" in last_reply())
+b.handle_message(111, "https://stubborn.example.com/")
+reqs = json.load(open(os.path.join(TMP, "adapter-requests.json"),
+                      encoding="utf-8"))
+rec = reqs[-1] if reqs else {}
+check("T14g2 URL text records the request (collecting, photo missing)",
+      rec.get("url") == "https://stubborn.example.com/"
+      and rec.get("photo_file_id") == ""
+      and rec.get("status") == "collecting"
+      and "لسه ناقصة" in last_reply())
+b.handle_photo(111, {"photo": [{"file_id": "small1"},
+                               {"file_id": "big99"}],
+                      "caption": "الكارت اللي فوق"})
+reqs = json.load(open(os.path.join(TMP, "adapter-requests.json"),
+                      encoding="utf-8"))
+rec = reqs[-1] if reqs else {}
+check("T14g3 photo (largest size) completes the request",
+      rec.get("photo_file_id") == "big99"
+      and "الكارت اللي فوق" in (rec.get("caption") or "")
+      and rec.get("status") == "complete"
+      and "الطلب كامل" in last_reply()
+      and "مش بيبني المحولات" in last_reply())
+check("T14g4 pending cleared once the request is complete",
+      b.state.get("pending", {}).get("111") is None)
+
+# (ح) 🗑: زرار الحذف بيعرض المصادر كأزرار، والضغط على مصدر بيمسحه
+# بنفس سلوك /remove الحالي (من غير تأكيد إضافي).
+b.handle_message(111, "/add https://news.example.com/ Remove Me")
+b.handle_callback(_cb("c-rm", "menu:remove"))
+rm_kb = _msgs(api)[-1][3] or {}
+check("T14h1 menu:remove lists sources as buttons",
+      "remove:remove-me" in _menu_data(_msgs(api)[-1])
+      and "اختار المصدر" in _msgs(api)[-1][2])
+b.handle_callback(_cb("c-rm2", "remove:remove-me"))
+srcs = json.load(open(os.path.join(TMP, "sources.json"), encoding="utf-8"))
+check("T14h2 tapping a source button removes it like /remove",
+      "remove-me" not in srcs and "تم المسح" in last_reply())
+
+# (ط) callback غريب + شات غير مصرّح: إجابة آمنة من غير كراش
+n_unk = len(api.sent)
+b.handle_callback(_cb("c-unk", "menu:nope"))
+check("T14i unknown callback answered safely, no crash",
+      ("callback", "c-unk", None) in api.sent
+      and "زر غير معروف" in last_reply()
+      and len(api.sent) == n_unk + 2)
+n_222 = len(api.sent)
+b.handle_callback(_cb("c-222", "menu:list", chat=222))
+check("T14j callback from non-allowed chat: answered, ignored",
+      ("callback", "c-222", None) in api.sent
+      and not any(s[0] == "message" and s[1] == 222
+                  for s in api.sent[n_222:]))
+
+# (ي) /help بيوثّق القايمة والأزرار
+b.handle_message(111, "/help")
+check("T14k /help documents the menu + buttons",
+      "/menu" in last_reply() and "/cancel" in last_reply()
+      and "🔧" in last_reply() and "محول مخصوص" in last_reply())
+
+# (ك) حلقة الـ poll نفسها بتتعامل مع callback_query وتحديثات الصور
+api_cb = FakeAPI()
+api_cb.updates = [
+    {"update_id": 9001, "callback_query": _cb("pc1", "menu:status")},
+    {"update_id": 9002, "message": {"chat": {"id": 111}, "text": "/menu"}},
+]
+api_cb.get_updates = lambda offset: api_cb.updates
+b_cb = botmod.Bot(api_cb, env={})
+n_poll = b_cb.poll()
+check("T14l poll loop handles callback + text updates, offset advances",
+      n_poll == 2 and b_cb.state["offset"] == 9003
+      and ("callback", "pc1", None) in api_cb.sent
+      and any("الفحص الجاي" in s[2] for s in api_cb.sent
+              if s[0] == "message")
+      and set(_menu_data(_msgs(api_cb)[-1])) == MENU_ALL)
 
 print()
 print(f"TOTAL: {len(PASS)} passed, {len(FAIL)} failed")

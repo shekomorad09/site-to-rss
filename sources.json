@@ -10,6 +10,17 @@
     "name": "COMSS.RU — Club",
     "template": "default"
   },
+  "giveaway-day": {
+    "adapter": "giveaway",
+    "base": "https://www.giveawayoftheday.com/",
+    "channel_desc": "Free licensed software every day — one giveaway a day, free today only.",
+    "channel_link": "https://www.giveawayoftheday.com/",
+    "channel_title": "Giveaway of the Day — Free licensed software every day",
+    "language": "en-us",
+    "list_url": "https://www.giveawayoftheday.com/",
+    "name": "Giveaway of the Day",
+    "template": "default"
+  },
   "source": {
     "adapter": "rss",
     "base": "https://miraxd-max.github.io/",

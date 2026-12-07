@@ -2,12 +2,15 @@ name: Telegram bot poll
 
 on:
   schedule:
-    # كل 5 دقايق — البوت بيرد على الأوامر من غير سيرفر دائم
+    # كل 5 دقايق — البوت بيرد على الأوامر من غير سيرفر دائم.
+    # نسخة احتياطية فقط: السلسلة الذاتية (آخر خطوة) هي الأساس، لأن جدولة
+    # GitHub ثبت أنها لا تُطلق بانتظام في هذا الريبو.
     - cron: "*/5 * * * *"
   workflow_dispatch: # تشغيل يدوي من زر Run workflow
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: bot-poll
@@ -30,6 +33,39 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           ALLOWED_CHAT_IDS: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python3 bot.py --poll
+      - name: Dispatch check-feeds in window
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # نافذتا الفحص اليوميتين (UTC): 06:00–06:14 و 18:00–18:14.
+          # النافذة 15 دقيقة (وليست 5) لأن دورة الاستطلاع ~6 دقائق، فممكن
+          # تفوت نافذة 5 دقائق كاملة حسب الطور؛ ملف العلامة يضمن الإرسال
+          # مرة واحدة فقط لكل نافذة مهما اتسعت. التشغيلات متسلسلة
+          # (concurrency group) فالتشغيل التالي يرى العلامة بعد commit
+          # الخطوة التالية. الفحص نفسه آمن أصلاً ضد التكرار (seen.json).
+          HM=$(date -u +%H:%M)
+          KEY=""
+          case "$HM" in
+            06:0[0-9]|06:1[0-4]) KEY="$(date -u +%Y-%m-%d)-06" ;;
+            18:0[0-9]|18:1[0-4]) KEY="$(date -u +%Y-%m-%d)-18" ;;
+          esac
+          if [ -z "$KEY" ]; then
+            echo "Outside check windows ($HM UTC), nothing to dispatch."
+            exit 0
+          fi
+          MARKER=".github/last-check-dispatch"
+          if [ "$(cat "$MARKER" 2>/dev/null)" = "$KEY" ]; then
+            echo "check-feeds already dispatched for window $KEY, skipping."
+            exit 0
+          fi
+          if gh workflow run check-feeds.yml --ref main --repo "${{ github.repository }}"; then
+            mkdir -p .github
+            echo "$KEY" > "$MARKER"
+            echo "Dispatched check-feeds for window $KEY."
+          else
+            echo "::warning::Failed to dispatch check-feeds for window $KEY, will retry next cycle."
+          fi
       - name: Commit changes
         run: |
           git config user.name "site-to-rss bot"
@@ -39,3 +75,37 @@ jobs:
           git commit -m "Bot poll: $(date -u +%Y-%m-%dT%H:%M)"
           git pull --rebase origin main || { git rebase --abort; echo "rebase conflict, skipping push"; exit 0; }
           git push
+      - name: Chain next poll
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # سلسلة ذاتية: كل تشغيل يطلق التشغيل التالي بعد ~4 دقائق، فالبوت
+          # يبقى شغال حتى لو جدولة GitHub (cron) لم تُطلق. التشغيل المُطلق
+          # ينتظر في نفس concurrency group حتى ينتهي التشغيل الحالي، فلا
+          # جمود: النوم محدود (240 ثانية) والتشغيل الحالي يخرج بعدها.
+          # تشغيل واحد فقط في كل مرة: إن كان هناك تشغيل آخر غير مكتمل
+          # (مثلاً من cron)، نتركه هو يكمل السلسلة ولا نطلق تشغيلاً إضافياً.
+          sleep 240
+          PENDING=$(gh api "repos/${{ github.repository }}/actions/workflows/bot-poll.yml/runs?per_page=10" --jq "[.workflow_runs[] | select(.status != \"completed\" and .id != ${{ github.run_id }})] | length" 2>/dev/null || echo "unknown")
+          case "$PENDING" in
+            ""|unknown)
+              echo "::warning::Could not list pending runs, dispatching anyway."
+              ;;
+            0)
+              ;;
+            *)
+              echo "Another bot-poll run is already pending ($PENDING), skipping self-dispatch."
+              exit 0
+              ;;
+          esac
+          for attempt in 1 2 3; do
+            if gh workflow run bot-poll.yml --ref main --repo "${{ github.repository }}"; then
+              echo "Dispatched next bot-poll run (attempt $attempt)."
+              exit 0
+            fi
+            echo "::warning::Self-dispatch attempt $attempt failed, retrying in 20s."
+            sleep 20
+          done
+          echo "::error::Self-dispatch failed after 3 attempts; chain is broken until cron or manual dispatch."
+          exit 1

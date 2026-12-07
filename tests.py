@@ -27,6 +27,10 @@ Tests:
       seen link excluded), /add seeds current items after the trial,
       following check posts 0 while a genuinely new item still posts;
       live miraxd case: 15 items, 0 new against comss-club seen URLs
+  T13 giveaway adapter: parse the daily card fixture into exactly 1
+      item (title/link/date/image/price), fetch_items routes the
+      giveaway adapter, repeat fetch posts 0 under dedup, a different
+      day's card posts 1, no card -> 0 items
 """
 import json
 import os
@@ -41,7 +45,8 @@ SRC = "/home/hatch/workspace/rss-project"
 TMP = tempfile.mkdtemp(prefix="rss-test-")
 for f in ("bot.py", "generate_feed.py", "maintenance.py", "README.md",
           "sources.json", "templates.json", "seen.json", "bot-state.json",
-          "comss-club.xml", "comss-club-dec.html", "miraxd-club.xml"):
+          "comss-club.xml", "comss-club-dec.html", "miraxd-club.xml",
+          "giveaway-day.html"):
     shutil.copy(os.path.join(SRC, f), os.path.join(TMP, f))
 sys.path.insert(0, TMP)
 import generate_feed as gf  # noqa: E402
@@ -341,6 +346,14 @@ check("T6c all placeholders replaced",
       and "{" not in rendered, rendered[:80])
 
 # ------------------------------------------------------------------ T7
+# الفحص هنا معزول على comss-club بس: ملف المصادر المحلي بيكبر مع الوقت
+# (giveaway-day وغيره)، فبنثبّت نسخة فيها comss-club بس عشان العدّ
+# يفضل دقيق — وباقي المصادر ليها اختباراتها الخاصة (T13).
+_tmp_srcs = json.load(open(os.path.join(TMP, "sources.json"),
+                           encoding="utf-8"))
+json.dump({"comss-club": _tmp_srcs["comss-club"]},
+          open(os.path.join(TMP, "sources.json"), "w", encoding="utf-8"),
+          ensure_ascii=False, indent=2, sort_keys=True)
 api2 = FakeAPI()
 b2 = botmod.Bot(api2, env={"TELEGRAM_CHAT_ID": "111"})
 # seen محدد صراحة من الفيكسچر: كل الروابط ما عدا الأول (الأحدث) —
@@ -558,6 +571,75 @@ check("T12i genuinely new item (new guid AND new link) still posts",
       and any("Delta News Four" in s[-1] for s in api5.sent),
       f"posted={posted_new}")
 gf.build_feed = _orig_build_feed
+
+# ------------------------------------------------------------------ T13
+# محوّل giveaway: بطاقة عرض اليوم الواحدة في giveawayoftheday.com
+# (الفيكسچر بلوك البطاقة نفسه من الصفحة الحيّة، 7 ديسمبر 2026).
+GIVEAWAY_HTML = open(os.path.join(TMP, "giveaway-day.html"),
+                     encoding="utf-8").read()
+g_items = gf.parse_giveaway_list(
+    GIVEAWAY_HTML, "https://www.giveawayoftheday.com/")
+check("T13a giveaway parse: exactly 1 item", len(g_items) == 1,
+      f"got {len(g_items)}")
+g0 = g_items[0] if g_items else {}
+check("T13b giveaway title/link/date/image",
+      g0.get("title") == "MiniTool Video Converter 6.1"
+      and g0.get("link") == "https://www.giveawayoftheday.com/"
+      "minitool-video-converter-6-1/"
+      and g0.get("date") == "2026-12-07"
+      and g0.get("image") == "https://giveawayoftheday.com/"
+      "wp-content/uploads/2026/06/d525c393d1728bff6fc9628c78ae6c10.png",
+      str(g0))
+check("T13c giveaway desc has card text + price",
+      "Convert audio & video files within minutes." in g0.get("desc", "")
+      and "$39.99" in g0.get("desc", "")
+      and "free today" in g0.get("desc", ""),
+      g0.get("desc", "")[:120])
+check("T13d no giveaway card: 0 items",
+      gf.parse_giveaway_list(
+          "<html><body><p>no card here</p></body></html>",
+          "https://www.giveawayoftheday.com/") == [])
+_prev_fetch = gf.fetch
+
+
+def _fetch_giveaway(url, timeout=30):
+    if "giveawayoftheday.com" in url:
+        return GIVEAWAY_HTML.encode("utf-8")
+    return _prev_fetch(url, timeout)
+
+
+gf.fetch = _fetch_giveaway
+gw_src = {"adapter": "giveaway",
+          "list_url": "https://www.giveawayoftheday.com/",
+          "base": "https://www.giveawayoftheday.com/"}
+gw_items, gw_how = gf.fetch_items("giveaway-day", gw_src)
+check("T13e fetch_items routes giveaway adapter, 1 item",
+      gw_how == "giveaway" and len(gw_items) == 1
+      and gw_items[0]["title"] == "MiniTool Video Converter 6.1",
+      f"how={gw_how} n={len(gw_items)}")
+gf.fetch = _prev_fetch
+seen_gw = set(botmod.item_keys(gw_items[0]))
+gw_again = gf.parse_giveaway_list(
+    GIVEAWAY_HTML, "https://www.giveawayoftheday.com/")
+gw_new = [it for it in gw_again
+          if not (botmod.item_keys(it) & seen_gw)]
+check("T13f repeat fetch of same card: 0 new under dedup",
+      len(gw_new) == 0, f"new={len(gw_new)}")
+next_html = (GIVEAWAY_HTML
+             .replace("MiniTool Video Converter 6.1", "Another App 2.0")
+             .replace("minitool-video-converter-6-1", "another-app-2-0")
+             .replace("December 7, 2026", "December 8, 2026"))
+next_items = gf.parse_giveaway_list(
+    next_html, "https://www.giveawayoftheday.com/")
+next_new = [it for it in next_items
+            if not (botmod.item_keys(it) & seen_gw)]
+check("T13g different day card: 1 new item",
+      len(next_items) == 1 and len(next_new) == 1
+      and next_items[0]["date"] == "2026-12-08"
+      and next_items[0]["title"] == "Another App 2.0"
+      and next_items[0]["link"] == "https://www.giveawayoftheday.com/"
+      "another-app-2-0/",
+      str(next_items[0] if next_items else None))
 
 print()
 print(f"TOTAL: {len(PASS)} passed, {len(FAIL)} failed")

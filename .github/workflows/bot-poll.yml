@@ -1,0 +1,39 @@
+name: Telegram bot poll
+
+on:
+  schedule:
+    # كل 5 دقايق — البوت بيرد على الأوامر من غير سيرفر دائم
+    - cron: "*/5 * * * *"
+  workflow_dispatch: # تشغيل يدوي من زر Run workflow
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bot-poll
+  cancel-in-progress: false
+
+jobs:
+  poll:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Poll Telegram updates
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          ALLOWED_CHAT_IDS: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python3 bot.py --poll
+      - name: Commit changes
+        run: |
+          git config user.name "site-to-rss bot"
+          git config user.email "actions@github.com"
+          git add -A
+          git diff --cached --quiet && exit 0
+          git commit -m "Bot poll: $(date -u +%Y-%m-%dT%H:%M)"
+          git pull --rebase origin main || { git rebase --abort; echo "rebase conflict, skipping push"; exit 0; }
+          git push

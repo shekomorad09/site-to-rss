@@ -26,6 +26,9 @@ State files (in the repo, committed by the workflows):
                       {link} {image}
     seen.json       — guids already posted (so nothing is sent twice)
     bot-state.json  — getUpdates offset + allowed chat ids + last runs
+                      + pending button-flow input (per chat)
+    adapter-requests.json — custom-adapter requests from the 🔧 button
+                      (url + photo file_id + comment); Dan builds them.
 """
 
 import json
@@ -51,6 +54,29 @@ MESSAGE_LIMIT = 4096    # Telegram text message
 
 DEFAULT_TEMPLATE = ("📰 {title}\n📅 {date} 👁 {views}\n\n"
                     "{description}\n\n🔗 {link}")
+
+
+# ------------------------------------------------------- القايمة (أزرار)
+def _btn(text, data):
+    return {"text": text, "callback_data": data}
+
+
+MAIN_MENU = {"inline_keyboard": [
+    [_btn("➕ إضافة موقع", "menu:add"),
+     _btn("🔍 فحص موقع", "menu:check")],
+    [_btn("🔧 محول مخصوص", "menu:adapter")],
+    [_btn("📋 مصادري", "menu:list"),
+     _btn("👁 معاينة", "menu:preview")],
+    [_btn("📊 الحالة", "menu:status"),
+     _btn("🗑 حذف مصدر", "menu:remove")],
+    [_btn("❓ مساعدة", "menu:help")],
+]}
+
+CANCEL_KEYBOARD = {"inline_keyboard": [
+    [_btn("❌ إلغاء", "menu:cancel")],
+]}
+
+MENU_TEXT = "القايمة الرئيسية — اختار 👇"
 
 
 # ------------------------------------------------------------------ json io
@@ -94,10 +120,18 @@ class BotAPI:
         return self.call("getUpdates",
                          {"offset": offset, "timeout": 0})["result"]
 
-    def send_message(self, chat_id, text):
-        return self.call("sendMessage",
-                         {"chat_id": chat_id, "text": text,
-                          "disable_web_page_preview": True})
+    def send_message(self, chat_id, text, reply_markup=None):
+        params = {"chat_id": chat_id, "text": text,
+                  "disable_web_page_preview": True}
+        if reply_markup is not None:
+            params["reply_markup"] = reply_markup
+        return self.call("sendMessage", params)
+
+    def answer_callback_query(self, callback_query_id, text=None):
+        params = {"callback_query_id": callback_query_id}
+        if text:
+            params["text"] = text
+        return self.call("answerCallbackQuery", params)
 
     def send_photo(self, chat_id, photo_url, caption):
         return self.call("sendPhoto",
@@ -280,6 +314,7 @@ class Bot:
         self.state = load_json("bot-state.json",
                                {"offset": 0, "allowed_chat_ids": [],
                                 "last_check": None, "last_poll": None})
+        self.requests = load_json("adapter-requests.json", [])
 
     # -- access ------------------------------------------------------
     def allowed_ids(self):
@@ -297,9 +332,34 @@ class Bot:
         save_json("sources.json", self.sources)
         save_json("templates.json", self.templates)
         save_json("seen.json", self.seen)
+        save_json("adapter-requests.json", self.requests)
 
-    def reply(self, chat_id, text):
-        self.api.send_message(chat_id, text)
+    def reply(self, chat_id, text, reply_markup=None):
+        self.api.send_message(chat_id, text, reply_markup=reply_markup)
+
+    # -- pending input (حالات انتظار من الأزرار) ----------------------
+    def _pending(self, chat_id):
+        return self.state.get("pending", {}).get(str(chat_id))
+
+    def _set_pending(self, chat_id, kind, extra=None):
+        pend = self.state.setdefault("pending", {})
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        entry = {"kind": kind, "at": now}
+        if kind == "adapter":
+            entry["request_id"] = f"req-{chat_id}-{now}"
+            entry["url"] = ""
+            entry["photo_file_id"] = ""
+            entry["caption"] = ""
+        if extra:
+            entry.update(extra)
+        pend[str(chat_id)] = entry
+        self.save_state()
+
+    def _clear_pending(self, chat_id):
+        pend = self.state.get("pending", {})
+        if str(chat_id) in pend:
+            del pend[str(chat_id)]
+            self.save_state()
 
     # -- commands ----------------------------------------------------
     def cmd_start(self, chat_id):
@@ -309,16 +369,18 @@ class Bot:
             self.reply(chat_id,
                        "أهلاً 👋 أنا بوت site-to-rss.\n"
                        "سجّلت الشات ده كشات التحكم والإشعارات.\n"
-                       "اكتب /help عشان تشوف الأوامر.")
+                       "اختار من القايمة 👇",
+                       reply_markup=MAIN_MENU)
         elif self.is_allowed(chat_id):
-            self.reply(chat_id,
-                       "أهلاً 👋 بوت site-to-rss شغال.\n"
-                       "اكتب /help عشان تشوف الأوامر.")
+            self.reply(chat_id, MENU_TEXT, reply_markup=MAIN_MENU)
         # غير مصرّح: تجاهل صامت.
+
+    def cmd_menu(self, chat_id):
+        self.reply(chat_id, MENU_TEXT, reply_markup=MAIN_MENU)
 
     def cmd_help(self, chat_id):
         self.reply(chat_id,
-                   "أوامر البوت:\n"
+                   "أوامر البوت (أو استخدم الأزرار من /menu):\n"
                    "/add <رابط القسم> [اسم] — إضافة موقع جديد + فحص "
                    "تلقائي وتجربة فورية لأول خبر\n"
                    "/check <رابط> — افحص موقع من غير ما تضيفه: عنده "
@@ -332,7 +394,20 @@ class Bot:
                    "/preview — معاينة آخر خبر بالقالب الحالي\n"
                    "/run — حدّث الفيدات دلوقتي وابعت الجديد\n"
                    "/status — حالة المصادر وآخر فحص\n"
+                   "/menu — قايمة الأزرار\n"
+                   "/cancel — إلغاء أي خطوة انتظار (زي إرسال رابط)\n"
                    "/help — القايمة دي\n\n"
+                   "الأزرار:\n"
+                   "➕ إضافة موقع — بيطلب اللينك وبعدها يضيفه ويبعت "
+                   "النتيجة والتجربة الفورية\n"
+                   "🔍 فحص موقع — بيطلب اللينك ويقولك عنده RSS ولا لأ\n"
+                   "🔧 محول مخصوص — للمواقع العنيدة: ابعت اللينك + "
+                   "صورة الجزء + تعليق، والطلب بيتسجل ودان بيبني "
+                   "المحول (البوت نفسه مش بيبني المحولات)\n"
+                   "📋 مصادري — كل المصادر المسجلة\n"
+                   "👁 معاينة — أحدث خبر بالصورة\n"
+                   "📊 الحالة — حالة البوت والمصادر\n"
+                   "🗑 حذف مصدر — اختار مصدر من الأزرار ويتمسح\n\n"
                    "الفحص التلقائي مرتين في اليوم: 08:00 و 20:00 "
                    "بتوقيت القاهرة.")
 
@@ -566,9 +641,199 @@ class Bot:
                    f"بوستات مبعوتة قبل كده: "
                    f"{len(self.seen.get('guids', []))}")
 
+    # -- pending input + adapter requests ---------------------------
+    @staticmethod
+    def _looks_like_url(text):
+        return (text or "").startswith(("http://", "https://"))
+
+    def _upsert_adapter_request(self, chat_id, pend):
+        """Upsert the draft adapter request (by request_id) into
+        adapter-requests.json. Status: collecting until url + photo
+        are both present, then complete."""
+        req_id = pend.get("request_id", "")
+        rec = None
+        for r in self.requests:
+            if r.get("id") == req_id:
+                rec = r
+                break
+        if rec is None:
+            rec = {"id": req_id, "chat_id": chat_id,
+                   "created_at": pend.get("at", ""), "status": "collecting",
+                   "url": "", "photo_file_id": "", "caption": ""}
+            self.requests.append(rec)
+        rec["url"] = pend.get("url", "")
+        rec["photo_file_id"] = pend.get("photo_file_id", "")
+        rec["caption"] = pend.get("caption", "")
+        rec["status"] = ("complete" if rec["url"] and rec["photo_file_id"]
+                         else "collecting")
+        self.save_state()
+        return rec
+
+    def _adapter_status_text(self, rec):
+        url = rec.get("url") or "—"
+        photo = "موجودة ✅" if rec.get("photo_file_id") else "لسه ناقصة"
+        cap = rec.get("caption") or "—"
+        lines = [
+            "تم تسجيل طلب المحول المخصوص ✅",
+            f"الموقع: {url}",
+            f"الصورة: {photo}",
+            f"التعليق: {cap}",
+        ]
+        if rec.get("status") == "complete":
+            lines.append(
+                "الطلب كامل — البوت نفسه مش بيبني المحولات، "
+                "دان هيبني المحول المخصوص وهيبلّغك لما يخلص.")
+        else:
+            lines.append("ابعت اللي ناقص (لينك / صورة الجزء / تعليق) "
+                         "عشان الطلب يكمل — أو /cancel للإلغاء.")
+        return "\n".join(lines)
+
+    def _consume_pending_text(self, chat_id, text):
+        pend = self._pending(chat_id)
+        if not pend:
+            return
+        kind = pend.get("kind")
+        if kind == "add":
+            parts = text.strip().split()
+            if not parts or not self._looks_like_url(parts[0]):
+                self.reply(chat_id,
+                           "الرابط لازم يبدأ بـ http:// أو https://\n"
+                           "ابعت اللينك تاني، أو /cancel للإلغاء.")
+                return
+            self._clear_pending(chat_id)
+            self.cmd_add(chat_id, parts)
+        elif kind == "check":
+            tokens = text.strip().split()
+            if not tokens or not self._looks_like_url(tokens[0]):
+                self.reply(chat_id,
+                           "الرابط لازم يبدأ بـ http:// أو https://\n"
+                           "ابعت اللينك تاني، أو /cancel للإلغاء.")
+                return
+            self._clear_pending(chat_id)
+            self.cmd_check(chat_id, [tokens[0]])
+        elif kind == "adapter":
+            tokens = text.strip().split()
+            if tokens and self._looks_like_url(tokens[0]):
+                pend["url"] = tokens[0]
+                rest = " ".join(tokens[1:]).strip()
+                if rest:
+                    pend["caption"] = ((pend.get("caption") + " " + rest)
+                                       .strip() if pend.get("caption")
+                                       else rest)
+            elif text.strip():
+                pend["caption"] = ((pend.get("caption") + " " +
+                                    text.strip()).strip()
+                                   if pend.get("caption") else text.strip())
+            self.save_state()
+            rec = self._upsert_adapter_request(chat_id, pend)
+            self.reply(chat_id, self._adapter_status_text(rec))
+            if rec["status"] == "complete":
+                self._clear_pending(chat_id)
+
+    def handle_photo(self, chat_id, msg):
+        """Photo update — only meaningful while an adapter request is
+        pending (the 🔧 button flow). Anything else is ignored."""
+        if not chat_id or not self.is_allowed(chat_id):
+            return
+        pend = self._pending(chat_id)
+        if not pend or pend.get("kind") != "adapter":
+            return
+        photos = msg.get("photo") or []
+        if not photos:
+            return
+        biggest = photos[-1]
+        pend["photo_file_id"] = biggest.get("file_id", "")
+        caption = (msg.get("caption") or "").strip()
+        if caption:
+            tokens = caption.split()
+            if self._looks_like_url(tokens[0]) and not pend.get("url"):
+                pend["url"] = tokens[0]
+            else:
+                pend["caption"] = ((pend.get("caption") + " " + caption)
+                                   .strip() if pend.get("caption") else caption)
+        self.save_state()
+        rec = self._upsert_adapter_request(chat_id, pend)
+        self.reply(chat_id, self._adapter_status_text(rec))
+        if rec["status"] == "complete":
+            self._clear_pending(chat_id)
+
+    def handle_callback(self, cb):
+        """Route a callback_query update: answer it (clears the
+        spinner), then run the matching action. Unknown data is
+        answered and ignored — never crashes the poll."""
+        cb_id = cb.get("id", "")
+        data = cb.get("data", "")
+        msg = cb.get("message") or {}
+        chat_id = ((msg.get("chat") or {}).get("id")
+                   or (cb.get("from") or {}).get("id"))
+        try:
+            self.api.answer_callback_query(cb_id)
+        except Exception as e:
+            print(f"  ! answerCallbackQuery failed ({e})")
+        if not chat_id or not self.is_allowed(chat_id):
+            return
+        if data == "menu:add":
+            self._set_pending(chat_id, "add")
+            self.reply(chat_id,
+                       "ابعت لينك الموقع اللي عايز تضيفه.\n"
+                       "(أو /cancel للإلغاء)",
+                       reply_markup=CANCEL_KEYBOARD)
+        elif data == "menu:check":
+            self._set_pending(chat_id, "check")
+            self.reply(chat_id,
+                       "ابعت لينك الموقع اللي عايز تفحصه.\n"
+                       "(أو /cancel للإلغاء)",
+                       reply_markup=CANCEL_KEYBOARD)
+        elif data == "menu:adapter":
+            self._set_pending(chat_id, "adapter")
+            self.reply(chat_id,
+                       "اطلب محول مخصوص للمواقع العنيدة.\n"
+                       "ابعت:\n"
+                       "1) لينك الموقع\n"
+                       "2) صورة الجزء اللي عايزله فيد\n"
+                       "3) تعليق توضح فيه الجزء المطلوب\n"
+                       "البوت نفسه مش بيبني المحولات — دان هيبني "
+                       "المحول المخصوص وهيبلّغك لما يخلص.\n"
+                       "(أو /cancel للإلغاء)",
+                       reply_markup=CANCEL_KEYBOARD)
+        elif data == "menu:list":
+            self.cmd_list(chat_id)
+        elif data == "menu:preview":
+            self.cmd_preview(chat_id)
+        elif data == "menu:status":
+            self.cmd_status(chat_id)
+        elif data == "menu:help":
+            self.cmd_help(chat_id)
+        elif data == "menu:main":
+            self.cmd_menu(chat_id)
+        elif data == "menu:cancel":
+            self._clear_pending(chat_id)
+            self.reply(chat_id, "اتلغى ✅")
+        elif data == "menu:remove":
+            if not self.sources:
+                self.reply(chat_id, "مفيش مصادر مسجلة لسه.")
+                return
+            kb = {"inline_keyboard": [
+                [_btn(src.get("name", key), f"remove:{key}")]
+                for key, src in sorted(self.sources.items())]}
+            kb["inline_keyboard"].append(
+                [_btn("⬅️ رجوع للقايمة", "menu:main")])
+            self.reply(chat_id, "اختار المصدر اللي عايز تمسحه:",
+                       reply_markup=kb)
+        elif data.startswith("remove:"):
+            self.cmd_remove(chat_id, [data[len("remove:"):]])
+        else:
+            self.reply(chat_id, "زر غير معروف — اكتب /menu.")
+
     # -- update dispatch ---------------------------------------------
     def handle_message(self, chat_id, text):
-        if not text or not text.startswith("/"):
+        if not text:
+            return
+        if not text.startswith("/"):
+            # نص عادي: استهلكه كإدخال منتظر لو فيه حالة انتظار
+            # (لينك بعد زرار ➕/🔍، أو لينك/تعليق بعد زرار 🔧).
+            if self.is_allowed(chat_id) and self._pending(chat_id):
+                self._consume_pending_text(chat_id, text)
             return
         parts = text.strip().split()
         cmd = parts[0].split("@")[0].lower()
@@ -578,8 +843,16 @@ class Bot:
             return
         if not self.is_allowed(chat_id):
             return  # صامت: أوامر من غير مصرّح بيها بتتجاهل
+        if cmd == "/cancel":
+            self._clear_pending(chat_id)
+            self.reply(chat_id, "اتلغى ✅")
+            return
+        # أي أمر تاني بيلغي حالة الانتظار
+        self._clear_pending(chat_id)
         if cmd == "/help":
             self.cmd_help(chat_id)
+        elif cmd == "/menu":
+            self.cmd_menu(chat_id)
         elif cmd == "/list":
             self.cmd_list(chat_id)
         elif cmd == "/add":
@@ -608,9 +881,16 @@ class Bot:
         n = 0
         for upd in updates:
             self.state["offset"] = upd["update_id"] + 1
-            msg = upd.get("message") or {}
-            chat = msg.get("chat", {})
-            self.handle_message(chat.get("id"), msg.get("text", ""))
+            if "callback_query" in upd:
+                self.handle_callback(upd["callback_query"])
+            else:
+                msg = upd.get("message") or {}
+                chat = msg.get("chat", {})
+                chat_id = chat.get("id")
+                if "photo" in msg:
+                    self.handle_photo(chat_id, msg)
+                else:
+                    self.handle_message(chat_id, msg.get("text", ""))
             n += 1
         self.state["last_poll"] = datetime.now(timezone.utc).strftime(
             "%Y-%m-%dT%H:%M:%SZ")

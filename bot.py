@@ -227,6 +227,42 @@ def post_item(api, chat_id, item, tmpl):
     return send_with_photo(api, chat_id, img, caption)
 
 
+# ------------------------------------------------------- منع التكرار
+def canonical_link(url):
+    """Normalize a link for dedup: lowercase scheme+host, drop the
+    fragment, drop a trailing slash. The query is kept — for comss it
+    carries the article id (?id=16682). Returns '' for an empty URL."""
+    url = (url or "").strip()
+    if not url:
+        return ""
+    try:
+        p = urlparse(url)
+    except Exception:
+        return url
+    if not p.scheme or not p.netloc:
+        return url.rstrip("/")
+    out = f"{p.scheme.lower()}://{p.netloc.lower()}{p.path.rstrip('/') or '/'}"
+    if p.query:
+        out += f"?{p.query}"
+    return out
+
+
+def item_keys(item):
+    """Every identifier an item is known by: its feed guid (if any) and
+    its canonical link. An item counts as already-sent if ANY key is in
+    seen — so a duplicate feed with different guids (miraxd's comss-N
+    vs the comss page URLs) is still caught by its link, and a feed
+    whose link changes is still caught by its guid."""
+    keys = set()
+    guid = (item.get("guid") or "").strip()
+    if guid:
+        keys.add(guid)
+    link = canonical_link(item.get("link") or "")
+    if link:
+        keys.add(link)
+    return keys
+
+
 # ------------------------------------------------------------------- bot
 def slugify(text):
     s = re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")
@@ -426,9 +462,21 @@ class Bot:
                    f"الطريقة: {how}\n"
                    f"لقيت {len(items)} عنصر — أولهم: {items[0]['title']}\n"
                    f"الفيد هيظهر بعد أول فحص: {PAGES_BASE}/{key}.xml\n"
-                   f"أو شغّل /run دلوقتي.")
+                   f"أو شغّل /run دلوقتي.\n"
+                   f"بعد التجربة الفورية هسجّل الأخبار الحالية كمقروءة — "
+                   f"الفحص الجاي هيبعت الجديد بس.")
         self.reply(chat_id, self.verdict_text(items, how, feed_url))
         self.send_trial(chat_id, items[0])
+        # Seed: سجّل عناصر المصدر الحالية (معرّفات + روابط) كمقروءة
+        # بعد التجربة — الفحص الجاي يبعت الجديد بس، من غير فيضان
+        # بالـ 15 خبر الحاليين ومن غير إعادة إرسال اللي اتبعت قبل كده
+        # من مصدر تاني. الكتابة دي في نفس تشغيل الـ poll، فخطوة
+        # Commit changes في الووركفلو بتحفظها في الريبو.
+        seen_now = set(self.seen.get("guids", []))
+        for it in items:
+            seen_now.update(item_keys(it))
+        self.seen["guids"] = sorted(seen_now)
+        self.save_state()
 
     def cmd_remove(self, chat_id, args):
         if not args:
@@ -572,6 +620,9 @@ class Bot:
 
     def check_and_post(self):
         """Regenerate all feeds, post items whose guid is not in seen.json.
+        An item counts as already-sent if its guid OR its canonical link
+        is in seen — so a second feed of the same content with different
+        guids (miraxd's comss-N vs the comss page URLs) posts nothing.
         Returns the number of posted items. Never marks items seen unless
         they were actually delivered (or there is nowhere to send them to
         yet — then they stay unseen for the next run)."""
@@ -592,7 +643,12 @@ class Bot:
             print("no target chat yet (no /start) — feeds regenerate, "
                   "posting skipped")
         posted = 0
-        seen_guids = set(self.seen.get("guids", []))
+        # seen يحوي معرّفات قديمة (روابط خام) وجديدة (معرّفات + روابط
+        # موحّدة): قارن بالصيغتين عشان القديم يفضل يتطابق.
+        seen_guids = set()
+        for s in self.seen.get("guids", []):
+            seen_guids.add(s)
+            seen_guids.add(canonical_link(s))
         for key in sorted(sources):
             try:
                 items = gf.build_feed(key, os.path.join(BASE_DIR, f"{key}.xml"),
@@ -607,18 +663,18 @@ class Bot:
                                       self.templates.get("default",
                                                          DEFAULT_TEMPLATE))
             for it in items:
-                guid = it["link"]
-                if guid in seen_guids:
+                keys = item_keys(it)
+                if keys & seen_guids:
                     continue
                 if not can_post:
                     continue
                 try:
                     for chat_id in targets:
                         post_item(self.api, chat_id, it, tmpl)
-                    seen_guids.add(guid)
+                    seen_guids.update(keys)
                     posted += 1
                 except Exception as e:
-                    print(f"  ! post failed {guid}: {e}")
+                    print(f"  ! post failed {it['link']}: {e}")
         self.seen["guids"] = sorted(seen_guids)
         self.seen["last_check"] = datetime.now(timezone.utc).strftime(
             "%Y-%m-%dT%H:%M:%SZ")

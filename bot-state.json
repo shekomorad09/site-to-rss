@@ -1,1 +1,6 @@
-{"allowed_chat_ids":[],"last_check":null,"last_poll":null,"offset":0}
+{
+  "allowed_chat_ids": [],
+  "last_check": null,
+  "last_poll": "2026-12-07T08:08:44Z",
+  "offset": 0
+}

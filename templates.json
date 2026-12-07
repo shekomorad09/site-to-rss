@@ -1,1 +1,3 @@
-{"default":"📰 {title}\n📅 {date} 👁 {views}\n\n{description}\n\n🔗 {link}"}
+{
+  "default": "📰 {title}\n📅 {date} 👁 {views}\n\n{description}\n\n🔗 {link}"
+}

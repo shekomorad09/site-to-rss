@@ -184,7 +184,7 @@ def parse_feed_xml(text, base):
         tag = _strip_ns(el.tag)
         if tag not in ("item", "entry"):
             continue
-        title = link = desc = date = img = ""
+        title = link = desc = date = img = guid = ""
         for ch in el:
             t = _strip_ns(ch.tag)
             if t == "title":
@@ -194,6 +194,12 @@ def parse_feed_xml(text, base):
                     link = ch.text.strip()
                 elif ch.get("href"):
                     link = ch.get("href")
+            elif t in ("guid", "id"):
+                # المعرّف الثابت للعنصر — قد يختلف عن الرابط (مثلاً
+                # comss-16682 مقابل رابط الصفحة الكامل). يتسجّل عشان
+                # منع التكرار يقارن بالمعرّف أو بالرابط، أيهما يطابق.
+                if ch.text and ch.text.strip():
+                    guid = ch.text.strip()
             elif t in ("description", "summary", "content"):
                 raw = ch.text or ""
                 if not desc:
@@ -212,6 +218,7 @@ def parse_feed_xml(text, base):
             items.append({
                 "link": urljoin(base, link),
                 "title": title,
+                "guid": guid,
                 "icon": img,
                 "date": date,
                 "views": "",

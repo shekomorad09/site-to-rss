@@ -1,26 +1,33 @@
 #!/usr/bin/env python3
 """site-to-rss — حوّل أي قسم في موقع بيتحدّث يومياً إلى رابط RSS بالصور.
 
-الفكرة: كل موقع ليه "محوّل" (adapter) صغير: رابط القسم + طريقة قراءة
-العناصر (العنوان، الرابط، الصورة، التاريخ، الوصف). المولّد بيسحب القسم،
-وبعدين بيسحب صفحة كل خبر عشان يجيب الوصف الكامل والصورة الكبيرة،
-ويطلع ملف RSS 2.0 احترافي (صورة في الوصف + media:content + enclosure).
+المصادر معرّفة في sources.json (مش جوه الكود):
+    كل مصدر: اسم + رابط القسم + نوع المحوّل (comss / generic / rss)
+    + القالب بتاعه من templates.json.
+
+المحوّلات:
+    comss   — قراءة مخصوصة لـ comss.ru (نفس الإخراج القديم بالظبط).
+    generic — (أ) لو الموقع عنده RSS/Atom معلن في <link> بيستخدمه؛
+              (ب) غير كده قارئ HTML عام (article / بطاقات / عناوين).
+              لو مفيش ولا عنصر بيرجع قايمة فاضية، والمعنى: الموقع ده
+              محتاج محوّل مخصوص، مش فيد فاضي.
+    rss     — رابط الفيد نفسه (RSS 2.0 أو Atom) يتسحب ويتحوّل زي ما هو.
 
 الاستخدام:
-    python3 generate_feed.py                 # يولّد كل المصادر المعرّفة
+    python3 generate_feed.py                 # يولّد كل المصادر
     python3 generate_feed.py comss-club      # مصدر واحد بس
-الناتج: ملف ‎.xml جنب السكربت، جاهز يتستضيف أو يتسحب في قارئ RSS.
-
-إضافة موقع جديد = إضافة مدخل في SOURCES + محوّل قراءة صغير (دالة parse_*).
+الناتج: ملف ‎.xml جنب السكربت. من غير أي مكتبات خارجية — Python 3 بس.
 """
 
 import gzip
+import json
 import os
 import re
 import sys
 import time
 import html as htmlmod
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from urllib.request import Request, urlopen
 from urllib.parse import urljoin
 import xml.etree.ElementTree as ET
@@ -62,10 +69,47 @@ def decode_html(raw):
         return raw.decode(enc, errors="ignore")
 
 
+def clean_text(s):
+    s = re.sub(r"<[^>]+>", "", s or "")
+    return htmlmod.unescape(re.sub(r"\s+", " ", s)).strip()
+
+
 def rfc822(date_str):
     """2026-12-06 -> Sat, 06 Dec 2026 08:00:00 GMT"""
     d = datetime.strptime(date_str.strip(), "%Y-%m-%d")
     return d.strftime("%a, %d %b %Y 08:00:00 GMT")
+
+
+def normalize_date(s):
+    """أي صيغة تاريخ شائعة -> YYYY-MM-DD، أو "" لو مش تاريخ."""
+    s = (s or "").strip()
+    if not s:
+        return ""
+    try:
+        return parsedate_to_datetime(s).strftime("%Y-%m-%d")
+    except (ValueError, TypeError):
+        pass
+    for fmt in ("%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y", "%Y/%m/%d",
+                "%d %b %Y", "%d %B %Y", "%Y-%m-%dT%H:%M:%S",
+                "%Y-%m-%dT%H:%M:%SZ", "%a, %d %b %Y %H:%M:%S %Z",
+                "%a, %d %b %Y %H:%M:%S GMT"):
+        try:
+            return datetime.strptime(s, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    m = re.search(r"(\d{4})-(\d{2})-(\d{2})", s)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+    m = re.search(r"(\d{2})\.(\d{2})\.(\d{4})", s)
+    if m:
+        return f"{m.group(3)}-{m.group(2)}-{m.group(1)}"
+    return ""
+
+
+def load_sources(path=None):
+    path = path or os.path.join(BASE_DIR, "sources.json")
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
 
 
 # ---------------------------------------------------------------- adapters
@@ -91,11 +135,10 @@ def parse_comss_list(html, base):
         link = urljoin(base, htmlmod.unescape(m_title.group(1)))
         desc = ""
         if m_desc:
-            desc = re.sub(r"<[^>]+>", "", m_desc.group(1))
-            desc = htmlmod.unescape(re.sub(r"\s+", " ", desc)).strip()
+            desc = clean_text(m_desc.group(1))
         items.append({
             "link": link,
-            "title": htmlmod.unescape(re.sub(r"\s+", " ", m_title.group(2))).strip(),
+            "title": clean_text(m_title.group(2)),
             "icon": m_img.group(1) if m_img else "",
             "date": m_date.group(1) if m_date else "",
             "views": re.sub(r"\s+", "", m_views.group(1)) if m_views else "",
@@ -121,30 +164,215 @@ def enrich_comss(item, polite_sleep=0.4):
     return item
 
 
-SOURCES = {
-    "comss-club": {
-        "channel_title": "COMSS.RU — Бесплатные лицензии (Club)",
-        "channel_link": "https://www.comss.ru/list.php?c=club",
-        "channel_desc": ("Бесплатные лицензии, расширенные пробные версии и "
-                         "специальные предложения — قسم Club في COMSS.RU"),
-        "language": "ru-ru",
-        "list_url": "https://www.comss.ru/list.php?c=club",
-        "base": "https://www.comss.ru/",
-        "parse_list": parse_comss_list,
-        "enrich": enrich_comss,
-    },
+# ------------------------------------------------------- RSS / Atom
+FEED_NS = {"media": "http://search.yahoo.com/mrss/",
+           "atom": "http://www.w3.org/2005/Atom"}
+
+
+def _strip_ns(tag):
+    return tag.rsplit("}", 1)[-1]
+
+
+def parse_feed_xml(text, base):
+    """RSS 2.0 أو Atom -> نفس شكل عناصر المحوّلات التانية."""
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        return []
+    items = []
+    for el in root.iter():
+        tag = _strip_ns(el.tag)
+        if tag not in ("item", "entry"):
+            continue
+        title = link = desc = date = img = ""
+        for ch in el:
+            t = _strip_ns(ch.tag)
+            if t == "title":
+                title = clean_text(ch.text)
+            elif t == "link":
+                if ch.text and ch.text.strip():
+                    link = ch.text.strip()
+                elif ch.get("href"):
+                    link = ch.get("href")
+            elif t in ("description", "summary", "content"):
+                raw = ch.text or ""
+                if not desc:
+                    desc = clean_text(raw)
+                if not img:
+                    m = re.search(r'<img[^>]+src="([^"]+)"', raw)
+                    if m:
+                        img = urljoin(base, htmlmod.unescape(m.group(1)))
+            elif t in ("pubDate", "published", "updated"):
+                date = normalize_date(ch.text or "")
+            elif t == "enclosure" and (ch.get("type") or "").startswith("image"):
+                img = urljoin(base, ch.get("url") or "")
+            elif t == "content" and ch.get("url"):
+                img = urljoin(base, ch.get("url"))
+        if title and link:
+            items.append({
+                "link": urljoin(base, link),
+                "title": title,
+                "icon": img,
+                "date": date,
+                "views": "",
+                "short_desc": desc,
+                "desc": desc,
+                "image": img,
+            })
+    return items
+
+
+def detect_feed_url(html, base):
+    """<link rel=alternate type=rss/atom> في الصفحة -> رابط الفيد، أو None."""
+    for m in re.finditer(
+            r'<link[^>]+rel=["\']alternate["\'][^>]*>', html, re.I):
+        tag = m.group(0)
+        if re.search(r'type=["\']application/(rss\+xml|atom\+xml)["\']',
+                     tag, re.I):
+            href = re.search(r'href=["\']([^"\']+)["\']', tag, re.I)
+            if href:
+                return urljoin(base, htmlmod.unescape(href.group(1)))
+    return None
+
+
+def looks_like_feed(text):
+    head = text.lstrip()[:500].lower()
+    return head.startswith("<?xml") and ("<rss" in head or "<feed" in head) \
+        or head.startswith("<rss") or head.startswith("<feed")
+
+
+# ------------------------------------------------------- generic HTML
+_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})|(\d{2}\.\d{2}\.\d{4})"
+                      r"|(\d{2}/\d{2}/\d{4})")
+
+
+def _parse_block(b, base):
+    # أول رابط فيه نص حقيقي (مش رابط أيقونة — صورته بس من غير نص)
+    title = link = ""
+    for m_a in re.finditer(r'<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', b, re.S):
+        t = clean_text(m_a.group(2))
+        if len(t) >= 3:
+            title, link = t, urljoin(base, htmlmod.unescape(m_a.group(1)))
+            break
+    if not title or link.startswith("javascript:") or link == base:
+        return None
+    m_img = re.search(r'<img[^>]+src="([^"]+)"', b)
+    icon = ""
+    if m_img:
+        src = htmlmod.unescape(m_img.group(1))
+        if src.startswith("http"):
+            icon = src
+    date = ""
+    m_time = re.search(r'<time[^>]+datetime="([^"]+)"', b, re.I)
+    if m_time:
+        date = normalize_date(m_time.group(1))
+    if not date:
+        m_d = _DATE_RE.search(clean_text(b))
+        if m_d:
+            date = normalize_date(m_d.group(0))
+    desc = ""
+    m_p = re.search(r"<p[^>]*>(.*?)</p>", b, re.S)
+    if m_p:
+        desc = clean_text(m_p.group(1))[:400]
+    return {"link": link, "title": title, "icon": icon, "date": date,
+            "views": "", "short_desc": desc}
+
+
+def parse_generic_list(html, base):
+    """قارئ HTML عام: article، أو بطاقات (item/post/card/entry)،
+    أو عناوين h2/h3 فيها روابط، أو صفوف Bootstrap متكررة (div.row).
+    قايمة فاضية = الموقع محتاج محوّل مخصوص."""
+    blocks = re.findall(r"<article\b.*?</article>", html, re.S | re.I)
+    if len(blocks) < 3:
+        blocks = re.findall(
+            r'<div[^>]+class="[^"]*\b(item|post|card|entry|news|article|'
+            r'list-item)\b[^"]*"[^>]*>.*?</div>', html, re.S | re.I)
+    if len(blocks) < 3:
+        blocks = re.findall(r"<h[23]\b.*?</h[23]>", html, re.S | re.I)
+    items, seen = [], set()
+    for b in blocks:
+        it = _parse_block(b, base)
+        if it and it["link"] not in seen:
+            seen.add(it["link"])
+            items.append(it)
+    if len(items) < 3:
+        # صفوف متكررة (نمط Bootstrap الشائع): قسّم عليها بدل ما تطابقها
+        parts = re.split(r'<div[^>]*class="[^"]*\brow\b[^"]*"[^>]*>',
+                         html)[1:]
+        row_items, row_seen = [], set()
+        for p in parts:
+            it = _parse_block(p, base)
+            if it and it["link"] not in row_seen:
+                row_seen.add(it["link"])
+                row_items.append(it)
+        if len(row_items) > len(items):
+            items = row_items
+    return items
+
+
+def enrich_generic(item, polite_sleep=0.4):
+    """صفحة الخبر: meta description + og:image (أو أول صورة كبيرة)."""
+    try:
+        html = decode_html(fetch(item["link"]))
+    except Exception as e:
+        print(f"  ! detail failed {item['link']}: {e}")
+        return item
+    m = re.search(r'<meta name="description" content="([^"]*)"', html)
+    if m:
+        item["desc"] = htmlmod.unescape(m.group(1)).strip()
+    m = re.search(r'og:image" content="([^"]*)"', html)
+    if m:
+        item["image"] = htmlmod.unescape(m.group(1))
+    elif item.get("icon"):
+        item["image"] = item["icon"]
+    time.sleep(polite_sleep)
+    return item
+
+
+ADAPTERS = {
+    "comss": {"parse_list": parse_comss_list, "enrich": enrich_comss},
+    "generic": {"parse_list": parse_generic_list,
+                "enrich": enrich_generic},
+    "rss": {"parse_list": parse_feed_xml, "enrich": enrich_generic},
 }
 
 
-# ------------------------------------------------------------------- build
-def build_feed(key, out_path):
-    src = SOURCES[key]
-    print(f"[{key}] fetching list: {src['list_url']}")
+def fetch_items(key, src):
+    """يسحب القسم ويرجع (items, how) — how: اسم الطريقة اللي اشتغلت."""
+    adapter = src.get("adapter", "generic")
     html = decode_html(fetch(src["list_url"]))
-    items = src["parse_list"](html, src["base"])
-    print(f"[{key}] {len(items)} items on page 1")
+    if adapter == "rss" or looks_like_feed(html):
+        return parse_feed_xml(html, src["base"]), "rss-feed"
+    if adapter == "comss":
+        return parse_comss_list(html, src["base"]), "comss"
+    feed_url = detect_feed_url(html, src["base"])
+    if feed_url:
+        try:
+            feed_html = decode_html(fetch(feed_url))
+            items = parse_feed_xml(feed_html, src["base"])
+            if items:
+                return items, "rss-discovered"
+        except Exception as e:
+            print(f"  ! discovered feed failed {feed_url}: {e}")
+    return parse_generic_list(html, src["base"]), "generic-html"
+
+
+# ------------------------------------------------------------------- build
+def build_feed(key, out_path, sources=None):
+    sources = sources or load_sources()
+    src = sources[key]
+    print(f"[{key}] fetching list: {src['list_url']}")
+    items, how = fetch_items(key, src)
+    print(f"[{key}] {len(items)} items via {how}")
+    if not items:
+        # أمان: فيد فاضي ماينفعش يمسح القديم — سيب الملف زي ما هو.
+        print(f"[{key}] WARNING: 0 items — keeping old file, "
+              "this source needs a custom adapter")
+        return []
+    adapter = ADAPTERS.get(src.get("adapter", "generic"),
+                           ADAPTERS["generic"])
     for it in items:
-        src["enrich"](it)
+        adapter["enrich"](it)
 
     now = datetime.now(timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT")
     out = []
@@ -199,9 +427,10 @@ def build_feed(key, out_path):
 
 
 if __name__ == "__main__":
-    keys = sys.argv[1:] or list(SOURCES)
+    sources = load_sources()
+    keys = sys.argv[1:] or list(sources)
     for k in keys:
-        if k not in SOURCES:
-            print(f"unknown source: {k} (available: {', '.join(SOURCES)})")
+        if k not in sources:
+            print(f"unknown source: {k} (available: {', '.join(sources)})")
             continue
-        build_feed(k, f"{BASE_DIR}/{k}.xml")
+        build_feed(k, f"{BASE_DIR}/{k}.xml", sources)

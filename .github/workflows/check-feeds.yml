@@ -35,7 +35,7 @@ jobs:
           python-version: "3.12"
       - name: Install image tools
         run: pip install Pillow
-      - name: Generate feeds and post new items
+      - name: Generate feeds and post current items
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}

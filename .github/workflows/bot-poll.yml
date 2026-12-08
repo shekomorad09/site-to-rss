@@ -13,7 +13,7 @@ permissions:
   actions: write
 
 concurrency:
-  group: site-to-rss-state
+  group: bot-poll
   cancel-in-progress: false
 
 jobs:

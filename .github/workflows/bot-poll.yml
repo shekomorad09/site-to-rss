@@ -13,7 +13,7 @@ permissions:
   actions: write
 
 concurrency:
-  group: bot-poll
+  group: site-to-rss-state
   cancel-in-progress: false
 
 jobs:
@@ -38,7 +38,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # نافذتا الفحص اليوميتين (UTC): 06:00–06:14 و 18:00–18:14.
+          # نوافذ الفحص اليومية (UTC): 06:00–06:14 و 08:30–08:44
+          # و 18:00–18:14. نافذة 10:30 بتوقيت القاهرة (08:30 UTC)
+          # بتلحق جديد COMSS اللي بينزل حوالي 10:00.
           # النافذة 15 دقيقة (وليست 5) لأن دورة الاستطلاع ~6 دقائق، فممكن
           # تفوت نافذة 5 دقائق كاملة حسب الطور؛ ملف العلامة يضمن الإرسال
           # مرة واحدة فقط لكل نافذة مهما اتسعت. التشغيلات متسلسلة
@@ -48,6 +50,7 @@ jobs:
           KEY=""
           case "$HM" in
             06:0[0-9]|06:1[0-4]) KEY="$(date -u +%Y-%m-%d)-06" ;;
+            08:3[0-9]|08:4[0-4]) KEY="$(date -u +%Y-%m-%d)-08" ;;
             18:0[0-9]|18:1[0-4]) KEY="$(date -u +%Y-%m-%d)-18" ;;
           esac
           if [ -z "$KEY" ]; then
@@ -67,14 +70,11 @@ jobs:
             echo "::warning::Failed to dispatch check-feeds for window $KEY, will retry next cycle."
           fi
       - name: Commit changes
+        # push-state.sh: بيدفع الحالة، ولو حصل rebase conflict بيدمج
+        # bot-state.json وبيعاود المحاولة؛ ولو فشل في الآخر بيفشّل
+        # التشغيل بصوت عالي بدل ما يسكّت على ضياع الدفع.
         run: |
-          git config user.name "site-to-rss bot"
-          git config user.email "actions@github.com"
-          git add -A
-          git diff --cached --quiet && exit 0
-          git commit -m "Bot poll: $(date -u +%Y-%m-%dT%H:%M)"
-          git pull --rebase origin main || { git rebase --abort; echo "rebase conflict, skipping push"; exit 0; }
-          git push
+          bash .github/scripts/push-state.sh "Bot poll: $(date -u +%Y-%m-%dT%H:%M)"
       - name: Chain next poll
         if: always()
         env:

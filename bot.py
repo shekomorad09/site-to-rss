@@ -4,7 +4,8 @@
 No Azure, no channel: notifications go to Sherif's own DM with the bot.
 Runs inside GitHub Actions (two workflows):
     bot-poll.yml   — every 5 min: getUpdates, handle commands.
-    check-feeds.yml — twice daily 06:00 + 18:00 UTC (= 08:00 + 20:00 EET):
+    check-feeds.yml — three times daily 06:00 + 08:30 + 18:00 UTC
+                      (= 08:00 + 10:30 + 20:00 EET):
                       regenerate feeds, post NEW items to the DM.
 
 Stdlib only — raw Telegram Bot API calls via urllib, no python-telegram-bot.
@@ -206,17 +207,29 @@ def photo_bytes_for(url, max_side=1280):
     Telegram could not fetch the CDN URL directly
     ("failed to get HTTP URL content"), so the bot downloads the image
     itself, re-encodes it as RGB JPEG and shrinks it to fit the message.
-    Returns None when the download or conversion fails.
+    The CDN sometimes resets the connection mid-download, so retry a
+    few times before giving up. Returns None when the download or
+    conversion fails.
     """
-    try:
-        req = Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urlopen(req, timeout=30) as r:
-            data = r.read()
-    except Exception as e:
-        print(f"  ! photo download failed ({e})")
-        return None
-    if len(data) > 10 * 1024 * 1024:
-        print("  ! photo too large, skipping")
+    data = None
+    for attempt in (1, 2, 3):
+        try:
+            req = Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urlopen(req, timeout=30) as r:
+                length = r.headers.get("Content-Length")
+                if length and int(length) > 10 * 1024 * 1024:
+                    print("  ! photo too large, skipping")
+                    return None
+                data = r.read()
+            break
+        except Exception as e:
+            print(f"  ! photo download failed (attempt {attempt}/3): {e}")
+            if attempt == 3:
+                return None
+            time.sleep(1 + attempt)
+    if data is None or len(data) > 10 * 1024 * 1024:
+        if data is not None:
+            print("  ! photo too large, skipping")
         return None
     try:
         from PIL import Image
@@ -297,6 +310,22 @@ def item_keys(item):
     return keys
 
 
+# مواعيد الفحص المجدولة (UTC) — 06:00 و 08:30 و 18:00
+# = 08:00 و 10:30 و 20:00 بتوقيت القاهرة. لازم تفضل متطابقة مع
+# check-feeds.yml ونوافذ الإرسال في bot-poll.yml.
+CHECK_TIMES_UTC = ((6, 0), (8, 30), (18, 0))
+
+
+def next_check_utc(now):
+    """Next scheduled check after `now` ("HH:MM" UTC, or "HH:MM غداً"
+    after the last check of the day)."""
+    for h, m in CHECK_TIMES_UTC:
+        if (now.hour, now.minute) < (h, m):
+            return f"{h:02d}:{m:02d}"
+    h, m = CHECK_TIMES_UTC[0]
+    return f"{h:02d}:{m:02d} غداً"
+
+
 # ------------------------------------------------------------------- bot
 def slugify(text):
     s = re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")
@@ -318,11 +347,24 @@ class Bot:
 
     # -- access ------------------------------------------------------
     def allowed_ids(self):
-        env_ids = [c.strip() for c in
-                   self.env.get("ALLOWED_CHAT_IDS", "").split(",") if c.strip()]
-        if env_ids:
-            return [int(c) for c in env_ids]
-        return [int(c) for c in self.state.get("allowed_chat_ids", [])]
+        ids = []
+        for c in self.env.get("ALLOWED_CHAT_IDS", "").split(","):
+            c = c.strip()
+            if not c:
+                continue
+            try:
+                ids.append(int(c))
+            except ValueError:
+                print(f"  ! ignoring bad ALLOWED_CHAT_IDS entry: {c!r}")
+        if ids:
+            return ids
+        out = []
+        for c in self.state.get("allowed_chat_ids", []):
+            try:
+                out.append(int(c))
+            except (TypeError, ValueError):
+                print(f"  ! ignoring bad allowed_chat_id in state: {c!r}")
+        return out
 
     def is_allowed(self, chat_id):
         return chat_id in self.allowed_ids()
@@ -408,7 +450,7 @@ class Bot:
                    "👁 معاينة — أحدث خبر بالصورة\n"
                    "📊 الحالة — حالة البوت والمصادر\n"
                    "🗑 حذف مصدر — اختار مصدر من الأزرار ويتمسح\n\n"
-                   "الفحص التلقائي مرتين في اليوم: 08:00 و 20:00 "
+                   "الفحص التلقائي 3 مرات في اليوم: 08:00 و 10:30 و 20:00 "
                    "بتوقيت القاهرة.")
 
     def cmd_list(self, chat_id):
@@ -426,8 +468,23 @@ class Bot:
     # -- فحص الرابط (مشترك بين /check و /add) -------------------------
     def check_url(self, url):
         """Fetch + detect, same logic fetch_items uses.
-        Returns (items, how, feed_url); how in {"rss-feed",
-        "rss-discovered", "generic-html"}. Raises on fetch failure."""
+        A registered source with a custom adapter for the same host
+        wins: its adapter knows the page's card, the generic reader
+        does not (e.g. /check on giveawayoftheday.com must report the
+        daily card, not the 5 nav links). Returns (items, how,
+        feed_url); how in {"rss-feed", "rss-discovered",
+        "generic-html", "custom-adapter"}. Raises on fetch failure."""
+        parsed = urlparse(url)
+        for key, src in self.sources.items():
+            if src.get("adapter") not in ("comss", "giveaway"):
+                continue
+            try:
+                host = urlparse(src.get("list_url", "")).netloc
+            except Exception:
+                continue
+            if host and host == parsed.netloc:
+                items, how = gf.fetch_items(key, src)
+                return items, "custom-adapter", src.get("list_url", url)
         html = gf.decode_html(gf.fetch(url))
         parsed = urlparse(url)
         base = f"{parsed.scheme}://{parsed.netloc}/"
@@ -454,6 +511,9 @@ class Bot:
                     "(طلع 0 عناصر).\n"
                     "ابعت الرابط لدان وهو يكتبله محوّل قراءة.")
         first = items[0]["title"]
+        if how == "custom-adapter":
+            return (f"الموقع ده متسجّل عندي بمحوّل مخصوص ✅\n"
+                    f"لقيت {len(items)} عنصر — أولهم: {first}")
         if how in ("rss-feed", "rss-discovered"):
             return (f"الموقع ده عنده فيد RSS/Atom مجاني ✅\n"
                     f"رابط الفيد: {feed_url}\n"
@@ -630,14 +690,13 @@ class Bot:
     def cmd_status(self, chat_id):
         last = self.state.get("last_check") or "لسه مفيش فحص"
         now = datetime.now(timezone.utc)
-        nxt = "06:00" if now.hour < 6 else ("18:00" if now.hour < 18
-                                            else "06:00 غداً")
+        nxt = next_check_utc(now)
         self.reply(chat_id,
                    f"المصادر: {len(self.sources)} "
                    f"({', '.join(sorted(self.sources)) or '—'})\n"
                    f"آخر فحص: {last}\n"
                    f"الفحص الجاي: {nxt} UTC "
-                   f"(08:00 / 20:00 بتوقيت القاهرة)\n"
+                   f"(08:00 / 10:30 / 20:00 بتوقيت القاهرة)\n"
                    f"بوستات مبعوتة قبل كده: "
                    f"{len(self.seen.get('guids', []))}")
 
@@ -881,16 +940,23 @@ class Bot:
         n = 0
         for upd in updates:
             self.state["offset"] = upd["update_id"] + 1
-            if "callback_query" in upd:
-                self.handle_callback(upd["callback_query"])
-            else:
-                msg = upd.get("message") or {}
-                chat = msg.get("chat", {})
-                chat_id = chat.get("id")
-                if "photo" in msg:
-                    self.handle_photo(chat_id, msg)
+            try:
+                if "callback_query" in upd:
+                    self.handle_callback(upd["callback_query"])
                 else:
-                    self.handle_message(chat_id, msg.get("text", ""))
+                    msg = upd.get("message") or {}
+                    chat = msg.get("chat", {})
+                    chat_id = chat.get("id")
+                    if "photo" in msg:
+                        self.handle_photo(chat_id, msg)
+                    else:
+                        self.handle_message(chat_id, msg.get("text", ""))
+            except Exception as e:
+                # تحديث واحد بايظ (أمر وقع في الشبكة مثلاً) مينفعش
+                # يوقّف باقي التحديثات ولا يضيّع الـ offset — الـ offset
+                # اتقدّم أصلاً، فالتحديث ده مش هيتعالج تاني، وباقي
+                # التحديثات بتتعالج عادي.
+                print(f"  ! update {upd.get('update_id')} failed: {e}")
             n += 1
         self.state["last_poll"] = datetime.now(timezone.utc).strftime(
             "%Y-%m-%dT%H:%M:%SZ")

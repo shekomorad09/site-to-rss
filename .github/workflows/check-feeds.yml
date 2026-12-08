@@ -2,13 +2,26 @@ name: Check feeds and notify
 
 on:
   schedule:
-    # مرتين في اليوم: 06:00 و 18:00 UTC = 08:00 و 20:00 بتوقيت القاهرة
+    # 3 مرات في اليوم: 06:00 و 08:30 و 18:00 UTC
+    # = 08:00 و 10:30 و 20:00 بتوقيت القاهرة.
+    # فحص 10:30 بيلحق جديد COMSS اللي بينزل حوالي 10:00 بدل ما
+    # يستنى لفحص 20:00.
     - cron: "0 6 * * *"
+    - cron: "30 8 * * *"
     - cron: "0 18 * * *"
   workflow_dispatch: # تشغيل يدوي من زر Run workflow
 
 permissions:
   contents: write
+
+# كل التشغيلات اللي بتكتب state في الريبو (poll / check / صيانة)
+# بتتشارك نفس المجموعة فمستحيل تشغيلان يتداخلا: تشغيل الفحص
+# مبيبدأش غير بعد ما تشغيل الـ poll يخلص ويدفع حالته، فمفيش
+# rebase conflict على bot-state.json تاني. cancel-in-progress: false
+# عشان التشغيل اللي في الانتظار يتنفذ مش يتلغي.
+concurrency:
+  group: site-to-rss-state
+  cancel-in-progress: false
 
 jobs:
   check:
@@ -29,11 +42,9 @@ jobs:
           ALLOWED_CHAT_IDS: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python3 bot.py --check
       - name: Commit changes
+        # push-state.sh: بيدفع الحالة، ولو حصل rebase conflict بيدمج
+        # bot-state.json وبيعاود المحاولة؛ ولو فشل في الآخر بيفشّل
+        # التشغيل بصوت عالي بدل ما يسكّت على ضياع الدفع (زي اللي حصل
+        # في تشغيل 48024284390).
         run: |
-          git config user.name "site-to-rss bot"
-          git config user.email "actions@github.com"
-          git add -A
-          git diff --cached --quiet && exit 0
-          git commit -m "Check feeds: $(date -u +%Y-%m-%dT%H:%M)"
-          git pull --rebase origin main || { git rebase --abort; echo "rebase conflict, skipping push"; exit 0; }
-          git push
+          bash .github/scripts/push-state.sh "Check feeds: $(date -u +%Y-%m-%dT%H:%M)"

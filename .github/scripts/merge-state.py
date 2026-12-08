@@ -7,14 +7,27 @@ Usage: merge-state.py <ours> <theirs> <output>
 
 Rule: start from theirs, then take the newest value of each
 time/offset field from either side, union allowed_chat_ids, and
-merge pending dicts (ours wins per chat id). Nothing is lost:
-a last_check, last_poll, or offset advance from either side
-survives the merge. Stdlib only.
+merge pending dicts per chat (the entry with the newest "at"
+wins; entries older than that chat's pending_cleared timestamp
+are dropped). failed_updates are unioned by update_id, newest
+first, capped at 20. pending_cleared keeps the newest timestamp
+per chat. Nothing is lost: a last_check, last_poll,
+last_check_attempt, or offset advance from either side survives
+the merge. Stdlib only.
 """
 import json
+import os
 import sys
 
-TIME_FIELDS = ("last_check", "last_poll")
+TIME_FIELDS = ("last_check", "last_poll", "last_check_attempt")
+FAILED_UPDATES_CAP = 20
+
+
+def _at(entry):
+    """Timestamp of a pending / failed-update entry; missing = oldest."""
+    if isinstance(entry, dict):
+        return entry.get("at") or ""
+    return ""
 
 
 def merge(ours, theirs):
@@ -24,7 +37,7 @@ def merge(ours, theirs):
         if o and (not t or o > t):
             out[f] = o
     o_off, t_off = ours.get("offset"), theirs.get("offset")
-    if isinstance(o_off, int) and isinstance(t_off, int):
+    if type(o_off) is int and type(t_off) is int:
         out["offset"] = max(o_off, t_off)
     elif o_off is not None:
         out["offset"] = o_off
@@ -36,15 +49,56 @@ def merge(ours, theirs):
                 ids.append(c)
     if ids:
         out["allowed_chat_ids"] = ids
-    pend = dict(theirs.get("pending") or {})
-    pend.update(ours.get("pending") or {})
+    # pending_cleared: newest timestamp per chat wins; kept in output.
+    cleared = {}
+    for src in (theirs.get("pending_cleared") or {},
+                ours.get("pending_cleared") or {}):
+        if isinstance(src, dict):
+            for chat, ts in src.items():
+                if ts and (chat not in cleared or ts > cleared[chat]):
+                    cleared[chat] = ts
+    if cleared:
+        out["pending_cleared"] = cleared
+    else:
+        out.pop("pending_cleared", None)
+    # pending: per chat the entry with the newest "at" wins; then
+    # drop any entry older than that chat's pending_cleared time.
+    pend = {}
+    for src in (theirs.get("pending") or {},
+                ours.get("pending") or {}):
+        if isinstance(src, dict):
+            for chat, entry in src.items():
+                if chat not in pend or _at(entry) > _at(pend[chat]):
+                    pend[chat] = entry
+    pend = {chat: entry for chat, entry in pend.items()
+            if chat not in cleared or _at(entry) >= cleared[chat]}
     if pend:
         out["pending"] = pend
     else:
         out.pop("pending", None)
+    # failed_updates: union by update_id, newest first by "at", cap 20.
+    failed = {}
+    for src in (theirs.get("failed_updates") or [],
+                ours.get("failed_updates") or []):
+        if isinstance(src, list):
+            for entry in src:
+                if not isinstance(entry, dict):
+                    continue
+                uid = entry.get("update_id")
+                if uid is None:
+                    continue
+                if uid not in failed or _at(entry) > _at(failed[uid]):
+                    failed[uid] = entry
+    failed_list = sorted(failed.values(), key=_at, reverse=True)
+    failed_list = failed_list[:FAILED_UPDATES_CAP]
+    if failed_list:
+        out["failed_updates"] = failed_list
+    else:
+        out.pop("failed_updates", None)
     for k, v in ours.items():
-        if k not in ("last_check", "last_poll", "offset",
-                     "allowed_chat_ids", "pending"):
+        if k not in TIME_FIELDS + ("offset", "allowed_chat_ids",
+                                   "pending", "pending_cleared",
+                                   "failed_updates"):
             out[k] = v
     return out
 
@@ -56,9 +110,11 @@ def main():
     with open(theirs_p, encoding="utf-8") as f:
         theirs = json.load(f)
     merged = merge(ours, theirs)
-    with open(out_p, "w", encoding="utf-8") as f:
+    tmp_p = out_p + ".tmp"
+    with open(tmp_p, "w", encoding="utf-8") as f:
         json.dump(merged, f, ensure_ascii=False, indent=2, sort_keys=True)
         f.write("\n")
+    os.replace(tmp_p, out_p)
 
 
 if __name__ == "__main__":

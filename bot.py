@@ -25,9 +25,12 @@ State files (in the repo, committed by the workflows):
     sources.json    — sources (edited by /add and /remove)
     templates.json  — post templates, {title} {date} {views} {description}
                       {link} {image}
-    seen.json       — guids already posted (so nothing is sent twice)
+    seen.json       — guids already posted (so nothing is sent twice),
+                      + seen_at timestamps + per-target deliveries
+                      + last_check / last_check_attempt
     bot-state.json  — getUpdates offset + allowed chat ids + last runs
                       + pending button-flow input (per chat)
+                      + failed_updates dead-letter list + pending_cleared
     adapter-requests.json — custom-adapter requests from the 🔧 button
                       (url + photo file_id + comment); Dan builds them.
 """
@@ -46,12 +49,19 @@ from io import BytesIO
 
 import generate_feed as gf
 
+# generate_feed.FeedFetchError is added by the generate_feed half of
+# this fix round (raised when the list fetch itself fails); resolve it
+# tolerantly so a build failure is still recorded as a source failure
+# if that half hasn't landed yet in this copy.
+FeedFetchError = getattr(gf, "FeedFetchError", Exception)
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PAGES_BASE = os.environ.get(
     "PAGES_BASE", "https://shekomorad09.github.io/site-to-rss")
 
 CAPTION_LIMIT = 1024    # Telegram photo caption
 MESSAGE_LIMIT = 4096    # Telegram text message
+PACE_SECONDS = 1.0      # pause between items in check_and_post
 
 DEFAULT_TEMPLATE = ("📰 {title}\n📅 {date} 👁 {views}\n\n"
                     "{description}\n\n🔗 {link}")
@@ -91,10 +101,15 @@ def load_json(name, default):
 
 
 def save_json(name, data):
+    """Atomic write: temp file in the same directory, then os.replace —
+    a crash mid-write can never leave a half-written state file behind
+    (the 8 Dec 2026 incident was a torn bot-state.json)."""
     path = os.path.join(BASE_DIR, name)
-    with open(path, "w", encoding="utf-8") as f:
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2, sort_keys=True)
         f.write("\n")
+    os.replace(tmp, path)
 
 
 # ------------------------------------------------------------------ Bot API
@@ -108,14 +123,39 @@ class BotAPI:
         data = json.dumps(params).encode("utf-8")
         req = Request(self.base + "/" + method, data=data, method="POST")
         req.add_header("Content-Type", "application/json")
-        try:
-            with urlopen(req, timeout=30) as r:
-                return json.loads(r.read())
-        except HTTPError as e:
-            body = e.read().decode("utf-8", "ignore")[:500]
-            raise RuntimeError(f"Telegram {method} HTTP {e.code}: {body}")
-        except URLError as e:
-            raise RuntimeError(f"Telegram {method} failed: {e}")
+        for attempt in (1, 2, 3):
+            try:
+                with urlopen(req, timeout=30) as r:
+                    resp = json.loads(r.read())
+            except HTTPError as e:
+                body = e.read().decode("utf-8", "ignore")[:500]
+                if e.code == 429 and attempt < 3:
+                    # Telegram flood control: honour retry_after.
+                    retry_after = 5
+                    try:
+                        retry_after = (json.loads(body).get("parameters")
+                                       or {}).get("retry_after") or 5
+                    except Exception:
+                        pass
+                    time.sleep(retry_after + 1)
+                    continue
+                raise RuntimeError(
+                    f"Telegram {method} HTTP {e.code}: {body}")
+            except URLError as e:
+                raise RuntimeError(f"Telegram {method} failed: {e}")
+            if not resp.get("ok", True):
+                # HTTP 200 with ok:false — Telegram refused the call
+                # (bad chat id, blocked bot, ...): never silently
+                # treat it as delivered.
+                desc = resp.get("description", "unknown error")
+                if resp.get("error_code") == 429 and attempt < 3:
+                    retry_after = ((resp.get("parameters") or {})
+                                   .get("retry_after") or 5)
+                    time.sleep(retry_after + 1)
+                    continue
+                raise RuntimeError(f"Telegram {method} failed: {desc}")
+            return resp
+        raise RuntimeError(f"Telegram {method} failed after 3 attempts")
 
     def get_updates(self, offset):
         return self.call("getUpdates",
@@ -217,7 +257,14 @@ def photo_bytes_for(url, max_side=1280):
             req = Request(url, headers={"User-Agent": "Mozilla/5.0"})
             with urlopen(req, timeout=30) as r:
                 length = r.headers.get("Content-Length")
-                if length and int(length) > 10 * 1024 * 1024:
+                try:
+                    size = int(length) if length else None
+                except ValueError:
+                    # Malformed header: length unknown, read anyway —
+                    # the 10MB post-read check below still applies.
+                    # (A ValueError here used to burn all 3 attempts.)
+                    size = None
+                if size is not None and size > 10 * 1024 * 1024:
                     print("  ! photo too large, skipping")
                     return None
                 data = r.read()
@@ -249,36 +296,55 @@ def photo_bytes_for(url, max_side=1280):
 
 def send_with_photo(api, chat_id, img, caption):
     """Send a caption with its image: upload the file first (the bot
-    downloads and re-encodes it), fall back to the image URL, then text."""
-    if img:
-        data = photo_bytes_for(img)
-        if data:
-            try:
-                api.send_photo_file(chat_id, data, caption)
-                return True
-            except Exception as e:
-                print(f"  ! sendPhoto upload failed ({e}), trying URL")
+    downloads and re-encodes it), fall back to the image URL, then text.
+    Returns a status string: "photo" (file upload), "url_photo" (URL
+    send), "text" (item has no image — plain text is the normal path),
+    or "text_fallback" (item HAS an image but both photo routes failed).
+    If even the text send raises, it propagates: that is a total
+    failure, not a fallback."""
+    if not img:
+        api.send_message(chat_id, caption)
+        return "text"
+    data = photo_bytes_for(img)
+    if data:
         try:
-            api.send_photo(chat_id, img, caption)
-            return True
+            api.send_photo_file(chat_id, data, caption)
+            return "photo"
         except Exception as e:
-            print(f"  ! sendPhoto failed ({e}), falling back to text")
+            print(f"  ! sendPhoto upload failed ({e}), trying URL")
+    try:
+        api.send_photo(chat_id, img, caption)
+        return "url_photo"
+    except Exception as e:
+        print(f"  !!! sendPhoto failed ({e}), falling back to text")
     api.send_message(chat_id, caption)
-    return True
+    return "text_fallback"
 
 
 def post_item(api, chat_id, item, tmpl):
-    """Photo + caption when there is a cover image, else a text message."""
+    """Photo + caption when there is a cover image, else a text message.
+    Returns send_with_photo's status string ("photo" / "url_photo" /
+    "text_fallback")."""
     img = item_text(item, "image")
     caption = fit_text(tmpl, item, CAPTION_LIMIT if img else MESSAGE_LIMIT)
     return send_with_photo(api, chat_id, img, caption)
 
 
 # ------------------------------------------------------- منع التكرار
+# Tracking params stripped by canonical_link (matched case-insensitively
+# on the key). Everything else in the query is kept verbatim, in its
+# original order — it can carry the article id (?id=16682 on comss).
+TRACKING_PARAMS = {"utm_source", "utm_medium", "utm_campaign", "utm_term",
+                   "utm_content", "fbclid"}
+
+
 def canonical_link(url):
     """Normalize a link for dedup: lowercase scheme+host, drop the
-    fragment, drop a trailing slash. The query is kept — for comss it
-    carries the article id (?id=16682). Returns '' for an empty URL."""
+    fragment, drop a trailing slash from the path, and strip known
+    tracking params (utm_*, fbclid). Nothing else is touched: the
+    remaining query params keep their original order, the path keeps
+    its case, and http/https stay distinct (no scheme merging).
+    Returns '' for an empty URL."""
     url = (url or "").strip()
     if not url:
         return ""
@@ -288,9 +354,12 @@ def canonical_link(url):
         return url
     if not p.scheme or not p.netloc:
         return url.rstrip("/")
+    query = "&".join(
+        part for part in p.query.split("&")
+        if part.split("=", 1)[0].lower() not in TRACKING_PARAMS)
     out = f"{p.scheme.lower()}://{p.netloc.lower()}{p.path.rstrip('/') or '/'}"
-    if p.query:
-        out += f"?{p.query}"
+    if query:
+        out += f"?{query}"
     return out
 
 
@@ -308,6 +377,15 @@ def item_keys(item):
     if link:
         keys.add(link)
     return keys
+
+
+def delivery_id(item):
+    """Stable id for one delivery attempt (seen.json "deliveries"):
+    the canonical link when the item has one, else its guid."""
+    link = canonical_link(item.get("link") or "")
+    if link:
+        return link
+    return (item.get("guid") or "").strip()
 
 
 # مواعيد الفحص المجدولة (UTC) — 06:00 و 08:30 و 18:00
@@ -340,10 +418,15 @@ class Bot:
         self.templates = load_json("templates.json",
                                    {"default": DEFAULT_TEMPLATE})
         self.seen = load_json("seen.json", {"guids": [], "last_check": None})
+        # seen.json v2: missing keys default to {} / None.
+        self.seen.setdefault("seen_at", {})
+        self.seen.setdefault("deliveries", {})
         self.state = load_json("bot-state.json",
                                {"offset": 0, "allowed_chat_ids": [],
                                 "last_check": None, "last_poll": None})
         self.requests = load_json("adapter-requests.json", [])
+        self.check_failures = []  # source keys whose build failed (9e)
+        self.poll_failures = 0    # updates that raised in poll() (10)
 
     # -- access ------------------------------------------------------
     def allowed_ids(self):
@@ -401,6 +484,8 @@ class Bot:
         pend = self.state.get("pending", {})
         if str(chat_id) in pend:
             del pend[str(chat_id)]
+            now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            self.state.setdefault("pending_cleared", {})[str(chat_id)] = now
             self.save_state()
 
     # -- commands ----------------------------------------------------
@@ -468,38 +553,59 @@ class Bot:
     # -- فحص الرابط (مشترك بين /check و /add) -------------------------
     def check_url(self, url):
         """Fetch + detect, same logic fetch_items uses.
-        A registered source with a custom adapter for the same host
-        wins: its adapter knows the page's card, the generic reader
-        does not (e.g. /check on giveawayoftheday.com must report the
-        daily card, not the 5 nav links). Returns (items, how,
-        feed_url); how in {"rss-feed", "rss-discovered",
-        "generic-html", "custom-adapter"}. Raises on fetch failure."""
+        (a) A registered source with a custom adapter whose list_url
+        matches the requested URL by host+path wins: its adapter knows
+        the page's card, the generic reader does not (e.g. /check on
+        giveawayoftheday.com must report the daily card, not the 5 nav
+        links). (b) Else the adapter URL patterns (comss list.php,
+        giveaway home) match with no registered source needed. (c) Else
+        the RSS / generic path. Returns (items, how, feed_url,
+        adapter_id); how in {"rss-feed", "rss-discovered",
+        "generic-html", "custom-adapter"} and adapter_id is None
+        except "comss"/"giveaway". feed_url is always the REQUESTED
+        url for custom-adapter matches — never the matched source's
+        list_url. Raises on fetch failure."""
         parsed = urlparse(url)
+        netloc = parsed.netloc.lower()
+        path = parsed.path.rstrip("/")
         for key, src in self.sources.items():
-            if src.get("adapter") not in ("comss", "giveaway"):
+            adapter = src.get("adapter")
+            if adapter not in ("comss", "giveaway"):
                 continue
             try:
-                host = urlparse(src.get("list_url", "")).netloc
+                sp = urlparse(src.get("list_url", ""))
             except Exception:
                 continue
-            if host and host == parsed.netloc:
+            if (sp.netloc.lower() == netloc
+                    and sp.path.rstrip("/") == path):
                 items, how = gf.fetch_items(key, src)
-                return items, "custom-adapter", src.get("list_url", url)
+                return items, "custom-adapter", url, adapter
+        if netloc in ("comss.ru", "www.comss.ru") and path == "/list.php":
+            adapter_id = "comss"
+        elif netloc == "www.giveawayoftheday.com" and path in ("/", ""):
+            adapter_id = "giveaway"
+        else:
+            adapter_id = None
+        if adapter_id:
+            temp_src = {"list_url": url,
+                        "base": f"{parsed.scheme}://{parsed.netloc}/",
+                        "adapter": adapter_id}
+            items, how = gf.fetch_items("__temp__", temp_src)
+            return items, "custom-adapter", url, adapter_id
         html = gf.decode_html(gf.fetch(url))
-        parsed = urlparse(url)
         base = f"{parsed.scheme}://{parsed.netloc}/"
         if gf.looks_like_feed(html):
-            return gf.parse_feed_xml(html, base), "rss-feed", url
+            return gf.parse_feed_xml(html, base), "rss-feed", url, None
         feed_url = gf.detect_feed_url(html, base)
         if feed_url:
             try:
                 feed_html = gf.decode_html(gf.fetch(feed_url))
                 found = gf.parse_feed_xml(feed_html, base)
                 if found:
-                    return found, "rss-discovered", feed_url
+                    return found, "rss-discovered", feed_url, None
             except Exception:
                 pass
-        return gf.parse_generic_list(html, base), "generic-html", None
+        return gf.parse_generic_list(html, base), "generic-html", None, None
 
     def verdict_text(self, items, how, feed_url):
         """Arabic verdict for a check: free RSS found / generic HTML /
@@ -530,8 +636,12 @@ class Bot:
         gf.enrich_generic(item)
         header = "تجربة فورية — دي عينة من اللي هيوصلك من المصدر ده:\n\n"
         img = item.get("image") or item.get("icon") or ""
-        limit = CAPTION_LIMIT - len(header) if img else MESSAGE_LIMIT
-        text = header + fit_text(self.templates["default"], item, limit)
+        limit = CAPTION_LIMIT if img else MESSAGE_LIMIT
+        body_limit = max(limit - len(header), 0)
+        text = header + fit_text(self.templates["default"], item,
+                                 body_limit)
+        if len(text) > limit:
+            text = text[:limit - 1] + "…"
         send_with_photo(self.api, chat_id, img, text)
 
     def cmd_check(self, chat_id, args):
@@ -543,7 +653,7 @@ class Bot:
             self.reply(chat_id, "الرابط لازم يبدأ بـ http:// أو https://")
             return
         try:
-            items, how, feed_url = self.check_url(url)
+            items, how, feed_url, adapter_id = self.check_url(url)
         except Exception as e:
             self.reply(chat_id, f"مقدرتش أوصل للرابط: {e}")
             return
@@ -559,7 +669,7 @@ class Bot:
             self.reply(chat_id, "الرابط لازم يبدأ بـ http:// أو https://")
             return
         try:
-            items, how, feed_url = self.check_url(url)
+            items, how, feed_url, adapter_id = self.check_url(url)
         except Exception as e:
             self.reply(chat_id, f"مقدرتش أوصل للرابط: {e}")
             return
@@ -567,7 +677,7 @@ class Bot:
             self.reply(chat_id, self.verdict_text(items, how, feed_url))
             return
         adapter = "rss" if how in ("rss-feed", "rss-discovered") \
-            else "generic"
+            else (adapter_id if adapter_id else "generic")
         parsed = urlparse(url)
         base = f"{parsed.scheme}://{parsed.netloc}/"
         if how == "rss-discovered":
@@ -590,6 +700,21 @@ class Bot:
             "adapter": adapter,
             "template": "default",
         }
+        # Seed FIRST, before the trial: the source's current items
+        # (keys + seen_at) count as read now, so the next check only
+        # posts genuinely new items. Seeding after the trial used to
+        # mean a trial failure left the source unseeded — and the
+        # next check flooded the DM with the ~15 current items.
+        # The write happens in this same poll run, so the workflow's
+        # Commit changes step saves it in the repo.
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        seen_now = set(self.seen.get("guids", []))
+        seen_at = self.seen.setdefault("seen_at", {})
+        for it in items:
+            for k in item_keys(it):
+                seen_now.add(k)
+                seen_at[k] = now
+        self.seen["guids"] = sorted(seen_now)
         self.save_state()
         self.reply(chat_id,
                    f"تمت الإضافة ✅\n"
@@ -598,19 +723,17 @@ class Bot:
                    f"لقيت {len(items)} عنصر — أولهم: {items[0]['title']}\n"
                    f"الفيد هيظهر بعد أول فحص: {PAGES_BASE}/{key}.xml\n"
                    f"أو شغّل /run دلوقتي.\n"
-                   f"بعد التجربة الفورية هسجّل الأخبار الحالية كمقروءة — "
+                   f"سجّلت الأخبار الحالية كمقروءة ✅ — "
                    f"الفحص الجاي هيبعت الجديد بس.")
         self.reply(chat_id, self.verdict_text(items, how, feed_url))
-        self.send_trial(chat_id, items[0])
-        # Seed: سجّل عناصر المصدر الحالية (معرّفات + روابط) كمقروءة
-        # بعد التجربة — الفحص الجاي يبعت الجديد بس، من غير فيضان
-        # بالـ 15 خبر الحاليين ومن غير إعادة إرسال اللي اتبعت قبل كده
-        # من مصدر تاني. الكتابة دي في نفس تشغيل الـ poll، فخطوة
-        # Commit changes في الووركفلو بتحفظها في الريبو.
-        seen_now = set(self.seen.get("guids", []))
-        for it in items:
-            seen_now.update(item_keys(it))
-        self.seen["guids"] = sorted(seen_now)
+        try:
+            self.send_trial(chat_id, items[0])
+        except Exception as e:
+            # Trial failure must not undo the registration (it stands,
+            # seeded) — just say so and move on.
+            print(f"  ! trial send failed for {key}: {e}")
+            self.reply(chat_id,
+                       "تمت الإضافة، لكن تعذّر إرسال رسالة التجربة.")
         self.save_state()
 
     def cmd_remove(self, chat_id, args):
@@ -649,8 +772,12 @@ class Bot:
             return
         header = "معاينة بالقالب الحالي:\n\n"
         img = item.get("image") or ""
-        limit = CAPTION_LIMIT - len(header) if img else MESSAGE_LIMIT
-        text = header + fit_text(self.templates["default"], item, limit)
+        limit = CAPTION_LIMIT if img else MESSAGE_LIMIT
+        body_limit = max(limit - len(header), 0)
+        text = header + fit_text(self.templates["default"], item,
+                                 body_limit)
+        if len(text) > limit:
+            text = text[:limit - 1] + "…"
         send_with_photo(self.api, chat_id, img, text)
 
     def _newest_item(self):
@@ -662,6 +789,10 @@ class Bot:
             try:
                 ch = ET.parse(path).getroot().find("channel")
             except ET.ParseError:
+                continue
+            if ch is None:
+                # XML بلا <channel> (ملف فاضي/بايظ): مش ParseError،
+                # بس مفيش عناصر — جرّب المصدر اللي بعده.
                 continue
             items = ch.findall("item")
             if not items:
@@ -689,16 +820,28 @@ class Bot:
 
     def cmd_status(self, chat_id):
         last = self.state.get("last_check") or "لسه مفيش فحص"
+        last_attempt = (self.state.get("last_check_attempt")
+                        or self.seen.get("last_check_attempt"))
         now = datetime.now(timezone.utc)
         nxt = next_check_utc(now)
-        self.reply(chat_id,
-                   f"المصادر: {len(self.sources)} "
-                   f"({', '.join(sorted(self.sources)) or '—'})\n"
-                   f"آخر فحص: {last}\n"
-                   f"الفحص الجاي: {nxt} UTC "
-                   f"(08:00 / 10:30 / 20:00 بتوقيت القاهرة)\n"
-                   f"بوستات مبعوتة قبل كده: "
-                   f"{len(self.seen.get('guids', []))}")
+        # عدّ عناصر فريدة مش روابط خام: نفس الخبر بصيغتين (بشرطة مائلة
+        # أخيرة ومن غيرها) كان بيتعدّ مرتين في الـ guids.
+        seen_unique = len({canonical_link(g)
+                           for g in self.seen.get("guids", [])})
+        lines = [
+            f"المصادر: {len(self.sources)} "
+            f"({', '.join(sorted(self.sources)) or '—'})\n"
+            f"آخر فحص: {last}\n"
+            f"الفحص الجاي: {nxt} UTC "
+            f"(08:00 / 10:30 / 20:00 بتوقيت القاهرة)\n"
+            f"بوستات مبعوتة قبل كده: {seen_unique}",
+        ]
+        if last_attempt and last_attempt != self.state.get("last_check"):
+            lines.append(f"آخر محاولة فحص: {last_attempt}")
+        failed = self.state.get("failed_updates") or []
+        if failed:
+            lines.append(f"تحديثات فاشلة مسجلة: {len(failed)}")
+        self.reply(chat_id, "\n".join(lines))
 
     # -- pending input + adapter requests ---------------------------
     @staticmethod
@@ -936,10 +1079,14 @@ class Bot:
         if self.api is None:
             print("TELEGRAM_BOT_TOKEN not set — poll skipped")
             return 0
+        self.poll_failures = 0
         updates = self.api.get_updates(self.state.get("offset", 0))
         n = 0
         for upd in updates:
-            self.state["offset"] = upd["update_id"] + 1
+            update_id = upd.get("update_id")
+            if update_id is None:
+                print("  !!! update without update_id, skipping")
+                continue
             try:
                 if "callback_query" in upd:
                     self.handle_callback(upd["callback_query"])
@@ -952,32 +1099,68 @@ class Bot:
                     else:
                         self.handle_message(chat_id, msg.get("text", ""))
             except Exception as e:
-                # تحديث واحد بايظ (أمر وقع في الشبكة مثلاً) مينفعش
-                # يوقّف باقي التحديثات ولا يضيّع الـ offset — الـ offset
-                # اتقدّم أصلاً، فالتحديث ده مش هيتعالج تاني، وباقي
-                # التحديثات بتتعالج عادي.
-                print(f"  ! update {upd.get('update_id')} failed: {e}")
+                # Dead-letter, DELIBERATE: a poison update must never
+                # head-of-line-block the whole poll queue — the user's
+                # commands would pile up behind it and the bot would
+                # look dead. So the offset advances past the bad
+                # update, and the failure stays visible here in the
+                # logs and in bot-state.json "failed_updates" instead
+                # of silently vanishing or stalling everything.
+                self.poll_failures += 1
+                now = datetime.now(timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ")
+                print(f"  !!! update {update_id} FAILED "
+                      f"(dead-lettered): {e}")
+                failed = self.state.setdefault("failed_updates", [])
+                failed.insert(0, {"update_id": update_id, "at": now,
+                                  "error": str(e)[:200]})
+                del failed[20:]
+                self.state["offset"] = update_id + 1
+                self.save_state()
+                n += 1
+                continue
+            self.state["offset"] = update_id + 1
+            self.save_state()
             n += 1
         self.state["last_poll"] = datetime.now(timezone.utc).strftime(
             "%Y-%m-%dT%H:%M:%SZ")
         self.save_state()
-        print(f"poll: {n} updates handled, offset {self.state['offset']}")
+        print(f"poll: {n} updates handled, offset {self.state['offset']}"
+              + (f", {self.poll_failures} failed (dead-lettered)"
+                 if self.poll_failures else ""))
         return n
+
+    def _backfill_seen_at(self):
+        """seen.json v2: legacy guids with no seen_at get backfilled
+        with last_check (or the epoch when there is no last_check yet)."""
+        seen_at = self.seen.setdefault("seen_at", {})
+        fallback = self.seen.get("last_check") or "1970-01-01T00:00:00Z"
+        for g in self.seen.get("guids", []):
+            seen_at.setdefault(g, fallback)
 
     def check_and_post(self):
         """Regenerate all feeds, post items whose guid is not in seen.json.
         An item counts as already-sent if its guid OR its canonical link
         is in seen — so a second feed of the same content with different
         guids (miraxd's comss-N vs the comss page URLs) posts nothing.
-        Returns the number of posted items. Never marks items seen unless
-        they were actually delivered (or there is nowhere to send them to
-        yet — then they stay unseen for the next run)."""
+        Delivery is per target chat: a chat that already got the item
+        (seen["deliveries"]) is skipped, a failed chat is retried next
+        run, and the item is only marked seen once EVERY target got it
+        — so a failure to one chat never loses the item, and a success
+        to one chat is never repeated. Returns the number of posted
+        items. Never marks items seen unless they were actually
+        delivered (or there is nowhere to send them to yet — then they
+        stay unseen for the next run)."""
+        self.check_failures = []
         sources = gf.load_sources()
         self.sources = sources
         targets = []
         env_chat = self.env.get("TELEGRAM_CHAT_ID", "").strip()
         if env_chat:
-            targets.append(int(env_chat))
+            try:
+                targets.append(int(env_chat))
+            except ValueError:
+                print(f"  ! ignoring bad TELEGRAM_CHAT_ID: {env_chat!r}")
         for c in self.allowed_ids():
             if c not in targets:
                 targets.append(c)
@@ -988,19 +1171,32 @@ class Bot:
         elif not targets:
             print("no target chat yet (no /start) — feeds regenerate, "
                   "posting skipped")
-        posted = 0
+        self._backfill_seen_at()
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         # seen يحوي معرّفات قديمة (روابط خام) وجديدة (معرّفات + روابط
         # موحّدة): قارن بالصيغتين عشان القديم يفضل يتطابق.
         seen_guids = set()
         for s in self.seen.get("guids", []):
             seen_guids.add(s)
             seen_guids.add(canonical_link(s))
+        seen_at = self.seen.setdefault("seen_at", {})
+        deliveries = self.seen.setdefault("deliveries", {})
+        posted = 0
+        text_fallbacks = 0
         for key in sorted(sources):
             try:
                 items = gf.build_feed(key, os.path.join(BASE_DIR, f"{key}.xml"),
                                       sources)
+            except FeedFetchError as e:
+                # The list fetch itself failed (or any other build
+                # error): record the source and keep going — one dead
+                # source must never kill the whole check.
+                self.check_failures.append(key)
+                print(f"[{key}] !!! build FAILED (fetch): {e}")
+                continue
             except Exception as e:
-                print(f"[{key}] build FAILED: {e}")
+                self.check_failures.append(key)
+                print(f"[{key}] !!! build FAILED: {e}")
                 continue
             if not items:
                 continue
@@ -1014,19 +1210,39 @@ class Bot:
                     continue
                 if not can_post:
                     continue
-                try:
-                    for chat_id in targets:
-                        post_item(self.api, chat_id, it, tmpl)
+                did = delivery_id(it)
+                per_chat = deliveries.setdefault(did, {})
+                for chat_id in targets:
+                    if per_chat.get(str(chat_id)) == "sent":
+                        continue
+                    try:
+                        status = post_item(self.api, chat_id, it, tmpl)
+                    except Exception as e:
+                        print(f"  ! post failed {it['link']} "
+                              f"-> {chat_id}: {e}")
+                        continue
+                    if status == "text_fallback":
+                        text_fallbacks += 1
+                    per_chat[str(chat_id)] = "sent"
+                    self.save_state()
+                if all(per_chat.get(str(c)) == "sent" for c in targets):
                     seen_guids.update(keys)
+                    for k in keys:
+                        seen_at[k] = now
+                    deliveries.pop(did, None)
+                    self.save_state()
                     posted += 1
-                except Exception as e:
-                    print(f"  ! post failed {it['link']}: {e}")
+                time.sleep(PACE_SECONDS)
         self.seen["guids"] = sorted(seen_guids)
-        self.seen["last_check"] = datetime.now(timezone.utc).strftime(
-            "%Y-%m-%dT%H:%M:%SZ")
-        self.state["last_check"] = self.seen["last_check"]
+        self.seen["last_check_attempt"] = now
+        self.state["last_check_attempt"] = now
+        if not self.check_failures:
+            self.seen["last_check"] = now
+            self.state["last_check"] = now
         self.save_state()
-        print(f"check: {posted} new items posted")
+        print(f"check: {posted} new items posted; "
+              f"failures: {self.check_failures or 'none'}; "
+              f"text fallbacks: {text_fallbacks}")
         return posted
 
 
@@ -1037,8 +1253,16 @@ def main():
     bot = Bot(api)
     if mode == "--poll":
         bot.poll()
+        if bot.poll_failures:
+            print(f"poll: {bot.poll_failures} update(s) failed "
+                  f"(dead-lettered — see bot-state.json failed_updates)")
+            sys.exit(1)
     elif mode == "--check":
         bot.check_and_post()
+        if bot.check_failures:
+            print(f"check: {len(bot.check_failures)} source(s) failed: "
+                  f"{', '.join(bot.check_failures)}")
+            sys.exit(1)
     else:
         print(__doc__)
         sys.exit(2)

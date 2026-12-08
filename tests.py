@@ -10,7 +10,7 @@ measures the tree it lives in and runs from a fresh clone — never
 from a hardcoded developer path. State fixtures are PRISTINE
 (written fresh into TMP): the repo's live bot-state.json already
 contains allowed_chat_ids, which would break /start self-registration
-tests, and the live seen.json would pollute dedup tests.
+tests, and the live seen.json would pollute seen tests.
 
 Tests:
   T1  py_compile on generate_feed.py and bot.py
@@ -22,8 +22,9 @@ Tests:
       /list, /add success, /add failure -> needs custom adapter,
       /template show/set/validation, /preview, /remove, /status)
   T6  template rendering + 1024-char caption / 4096-char message caps
-  T7  check_and_post: only unseen items are posted, seen.json updated,
-      second run posts 0
+  T7  check_and_post: every check posts all current items (seen is
+      record-only since 8 Dec 2026), seen.json updated, second run
+      re-posts all 15
   T8  photo_bytes_for downloads + converts a real cover to JPEG <=1280
   T9  /check verdicts: direct feed, discovered feed, generic page,
       zero items, missing URL
@@ -32,14 +33,15 @@ Tests:
       flat list, per-source dict, under-limit) + README Status update;
       prune_guids with seen_at keeps the NEWEST 200 by timestamp
       (missing = epoch) and prune_seen prunes v2 dicts consistently
-  T12 no-repeat rule: dedup by guid OR canonical link (new guid +
-      seen link excluded), /add seeds current items BEFORE the trial,
-      following check posts 0 while a genuinely new item still posts;
-      live miraxd case: 15 items, 0 new against comss-club seen URLs
+  T12 seen is record-only now (no-repeat rule deleted 8 Dec 2026):
+      item_keys still = guid + canonical link, /add still seeds current
+      items BEFORE the trial, but every check re-posts all current
+      items — seeded or already-seen; live miraxd case: all 15 post
+      against comss-club seen URLs, and all 15 get recorded
   T13 giveaway adapter: parse the daily card fixture into exactly 1
       item (title/link/date/image/price), fetch_items routes the
-      giveaway adapter, repeat fetch posts 0 under dedup, a different
-      day's card posts 1, no card -> 0 items
+      giveaway adapter, repeat fetch returns the same card and a
+      check re-posts it, a different day's card has distinct keys
   T14 inline-button menu: /start + /menu show the 8-button keyboard;
       callbacks route (list/preview/status/help/remove with source
       buttons); add/check pending input persisted in bot-state.json
@@ -56,15 +58,16 @@ Tests:
       (4-tuple incl. adapter_id); next_check_utc knows the 08:30
       check; merge-state.py keeps the newest field from either side
       (incl. last_check_attempt, int-only offset); the 8 Dec seen
-      repair dedups both items; the three workflows have SEPARATE
+      repair records both items; the three workflows have SEPARATE
       concurrency groups (bot-poll / check-feeds /
       weekly-maintenance), cancel-in-progress false, `if: always()`
       on every Commit step, and the stated timeouts
   T16 regression tests for the fix round (see the T16 section):
       rebase merges (bot-state pending wins, seen union + seen_at max
       + deliveries union, unrelated-file upstream path), poll
-      dead-letter + main() exit 1, crash-after-first-item no-repost,
-      per-target delivery no-duplicate, same-host section adapter,
+      dead-letter + main() exit 1, crash-after-first-item re-posts
+      both on the next run, per-target delivery no-duplicate,
+      same-host section adapter,
       custom-adapter /add stays custom, trial failure still seeds,
       >200 GUIDs newest-by-seen_at end to end, empty feed vs fetch
       failure, Telegram 429 retry, text_fallback / text statuses,
@@ -96,7 +99,7 @@ for f in ("bot.py", "generate_feed.py", "maintenance.py", "README.md",
     shutil.copy(os.path.join(SRC, f), os.path.join(TMP, f))
 # PRISTINE state (never the repo's live files): live bot-state.json
 # already contains allowed_chat_ids [97100210], which would break
-# /start self-registration, and live seen.json would pollute dedup.
+# /start self-registration, and live seen.json would pollute seen tests.
 with open(os.path.join(TMP, "bot-state.json"), "w",
           encoding="utf-8") as fh:
     json.dump({"offset": 0, "allowed_chat_ids": [], "last_check": None,
@@ -421,26 +424,29 @@ json.dump({"comss-club": _tmp_srcs["comss-club"]},
 api2 = FakeAPI()
 b2 = botmod.Bot(api2, env={"TELEGRAM_CHAT_ID": "111"})
 # seen محدد صراحة من الفيكسچر: كل الروابط ما عدا الأول (الأحدث) —
-# مينفعش نفترض محتوى الملف، لأن /add في T5/T10 بيسيّد عناصر جديدة
+# مينفعش نفترض محتوى الملف، لأن /add في T5/T10 بيسيّد عناصر جديدة.
+# الفحص دلوقتي بيبعت الـ 15 كلهم رغم إن 14 متسجلة (seen سجل فقط).
 fixture_guids = [i.findtext("link") for i in
                  ET.parse(os.path.join(TMP, "comss-club.xml")).getroot()
                  .find("channel").findall("item")]
 b2.seen["guids"] = fixture_guids[1:]
 botmod.save_json("seen.json", b2.seen)
 posted = b2.check_and_post()
-check("T7a check posts only the 1 unseen item", posted == 1,
-      f"posted={posted}")
+check("T7a check posts all 15 current items despite 14 recorded",
+      posted == 15, f"posted={posted}")
 photos = [s for s in api2.sent if s[0] == "photo_file"]
-check("T7b posted via uploaded photo file (JPEG, with title)",
-      len(photos) == 1 and photos[0][2][:3] == b"\xff\xd8\xff"
-      and newest_title in photos[0][3],
-      str(photos[0][2][:20]) if photos else "no photo file")
+check("T7b all 15 posted via uploaded photo file (JPEG, with title)",
+      len(photos) == 15 and all(p[2][:3] == b"\xff\xd8\xff"
+                                for p in photos)
+      and any(newest_title in p[3] for p in photos),
+      f"photos={len(photos)}")
 seen_after = json.load(open(os.path.join(TMP, "seen.json"),
                             encoding="utf-8"))["guids"]
 check("T7c seen.json back to 15 guids", len(seen_after) == 15,
       f"got {len(seen_after)}")
 posted2 = b2.check_and_post()
-check("T7d second check posts 0", posted2 == 0, f"posted={posted2}")
+check("T7d second check re-posts all 15", posted2 == 15,
+      f"posted={posted2}")
 
 # ------------------------------------------------------------------ T8
 from io import BytesIO as _BytesIO
@@ -548,9 +554,11 @@ check("T11j prune_guids without seen_at keeps the tail (legacy)",
       and _legacy[-1] == "u249")
 
 # ------------------------------------------------------------------ T12
-# قاعدة عدم التكرار: عنصر يُحسب مبعوتاً لو معرّفه أو رابطه الموحّد في
-# seen — و /add بيسجّل عناصر المصدر الحالية قبل التجربة الفورية
-# (seed-first: لو التجربة فشلت، التسجيل يفضل قائم — شوف T16i).
+# قاعدة عدم التكرار اتحذفت (8 ديسمبر 2026): seen بقى سجل فقط — كل
+# فحص بيبعت كل العناصر الحالية حتى لو متسجلة. item_keys (معرّف +
+# رابط موحّد) لسه هوية العنصر للتسجيل، و /add لسه بيسجّل عناصر
+# المصدر الحالية قبل التجربة الفورية (seed-first: لو التجربة فشلت،
+# التسجيل يفضل قائم — شوف T16i).
 check("T12a canonical_link normalizes scheme/host/fragment/slash",
       botmod.canonical_link("https://EXAMPLE.com/p/1#frag") ==
       "https://example.com/p/1"
@@ -592,18 +600,46 @@ miraxd_text = open(os.path.join(TMP, "miraxd-club.xml"),
                    encoding="utf-8").read()
 miraxd_items = gf.parse_feed_xml(miraxd_text,
                                  "https://miraxd-max.github.io/")
-miraxd_new = [it for it in miraxd_items
-              if not (botmod.item_keys(it) & REPO_SEEN)]
-miraxd_guid_only_miss = [it for it in miraxd_items
-                         if (it.get("guid") or "") not in REPO_SEEN]
-check("T12c live miraxd feed: 15 items, 0 new vs comss-club seen links",
-      len(miraxd_items) == 15 and len(miraxd_new) == 0,
-      f"items={len(miraxd_items)} new={len(miraxd_new)}")
-check("T12d guid-only dedup would miss all 15 miraxd items",
-      len(miraxd_guid_only_miss) == 15,
-      f"missed={len(miraxd_guid_only_miss)}")
+# الحالة الحيّة: كل الـ 15 رابطاً في seen أصلاً — الفحص دلوقتي
+# بيبعت الـ 15 كلهم برضه (مفيش استبعاد)، وبيسجّل مفاتيحهم.
+_srcs_mx = json.load(open(os.path.join(TMP, "sources.json"),
+                          encoding="utf-8"))
+_srcs_mx["miraxd"] = {"adapter": "rss",
+                      "list_url": "https://miraxd-max.github.io/feed.xml",
+                      "base": "https://miraxd-max.github.io/",
+                      "template": "default"}
+json.dump(_srcs_mx, open(os.path.join(TMP, "sources.json"), "w",
+                         encoding="utf-8"), ensure_ascii=False)
+botmod.save_json("seen.json", {"guids": sorted(REPO_SEEN),
+                               "last_check": None})
 
-# (أ) عنصر بمعرّف جديد ورابط مبعوت أصلاً -> يُستبعد من الفحص
+
+def _fake_build_mx(key, out_path, sources=None):
+    return [dict(it) for it in miraxd_items] if key == "miraxd" else []
+
+
+_orig_build_mx = gf.build_feed
+_orig_pbf_mx = botmod.photo_bytes_for
+gf.build_feed = _fake_build_mx
+botmod.photo_bytes_for = lambda url, max_side=1280: None
+try:
+    api_mx = FakeAPI()
+    b_mx = botmod.Bot(api_mx, env={"TELEGRAM_CHAT_ID": "111"})
+    posted_mx = b_mx.check_and_post()
+    _seen_mx = json.load(open(os.path.join(TMP, "seen.json"),
+                              encoding="utf-8"))["guids"]
+finally:
+    gf.build_feed = _orig_build_mx
+    botmod.photo_bytes_for = _orig_pbf_mx
+check("T12c live miraxd feed: all 15 post despite seen links",
+      len(miraxd_items) == 15 and posted_mx == 15,
+      f"items={len(miraxd_items)} posted={posted_mx}")
+check("T12d check records every miraxd key (guid + link)",
+      all(k in _seen_mx for it in miraxd_items
+          for k in botmod.item_keys(it)),
+      f"seen={len(_seen_mx)}")
+
+# (أ) عنصر بمعرّف جديد ورابط مبعوت أصلاً -> بيتبعت برضه (مفيش استبعاد)
 botmod.save_json("seen.json", {"guids":
       ["https://www.comss.ru/page.php?id=16682"], "last_check": None})
 _srcs = json.load(open(os.path.join(TMP, "sources.json"),
@@ -629,13 +665,13 @@ gf.build_feed = _fake_build_dup
 api3 = FakeAPI()
 b3 = botmod.Bot(api3, env={"TELEGRAM_CHAT_ID": "111"})
 posted_dup = b3.check_and_post()
-check("T12e new guid + already-seen link is excluded from check",
-      posted_dup == 0 and not api3.sent,
+check("T12e new guid + already-seen link is posted anyway",
+      posted_dup == 1 and len(api3.sent) == 1,
       f"posted={posted_dup} sent={len(api3.sent)}")
 gf.build_feed = _orig_build_feed
 
-# (ب/ج) /add بيسجّل (seed) قبل التجربة، والفحص اللي بعده بيبعت 0،
-# والخبر الجديد فعلاً (معرّف + رابط جديدين) بيتبعت
+# (ب/ج) /add بيسجّل (seed) قبل التجربة، والفحص اللي بعده بيبعت
+# كل العناصر المسجلة من جديد (3)، ومع خبر جديد فعلاً بيبعت 4
 api4 = FakeAPI()
 b4 = botmod.Bot(api4, env={})
 n4 = len(api4.sent)
@@ -665,8 +701,8 @@ def _fake_build_seed(key, out_path, sources=None):
 gf.build_feed = _fake_build_seed
 b4b = botmod.Bot(FakeAPI(), env={"TELEGRAM_CHAT_ID": "111"})
 posted_seed = b4b.check_and_post()
-check("T12h check right after /add posts 0 for seeded items",
-      posted_seed == 0, f"posted={posted_seed}")
+check("T12h check right after /add re-posts all 3 seeded items",
+      posted_seed == 3, f"posted={posted_seed}")
 new_item = {"title": "Delta News Four",
             "link": "https://news.example.com/p4", "guid": "news-4",
             "date": "2026-12-07", "views": "", "short_desc": "Fourth.",
@@ -683,8 +719,8 @@ gf.build_feed = _fake_build_seed_new
 api5 = FakeAPI()
 b5 = botmod.Bot(api5, env={"TELEGRAM_CHAT_ID": "111"})
 posted_new = b5.check_and_post()
-check("T12i genuinely new item (new guid AND new link) still posts",
-      posted_new == 1
+check("T12i check with a new item posts all 4 (3 seeded + 1 new)",
+      posted_new == 4
       and any("Delta News Four" in s[-1] for s in api5.sent),
       f"posted={posted_new}")
 gf.build_feed = _orig_build_feed
@@ -738,20 +774,52 @@ gf.fetch = _prev_fetch
 seen_gw = set(botmod.item_keys(gw_items[0]))
 gw_again = gf.parse_giveaway_list(
     GIVEAWAY_HTML, "https://www.giveawayoftheday.com/")
-gw_new = [it for it in gw_again
-          if not (botmod.item_keys(it) & seen_gw)]
-check("T13f repeat fetch of same card: 0 new under dedup",
-      len(gw_new) == 0, f"new={len(gw_new)}")
+check("T13f repeat fetch of same card: same 1 item, same keys",
+      len(gw_again) == 1
+      and botmod.item_keys(gw_again[0]) == seen_gw,
+      f"n={len(gw_again)}")
+# ...وفحص حقيقي بيبعت البطاقة من جديد رغم إنها متسجلة (seen سجل فقط).
+_srcs_gw = json.load(open(os.path.join(TMP, "sources.json"),
+                          encoding="utf-8"))
+_srcs_gw["giveaway-day"] = {"adapter": "giveaway",
+                            "list_url": "https://www.giveawayoftheday.com/",
+                            "base": "https://www.giveawayoftheday.com/",
+                            "template": "default"}
+json.dump(_srcs_gw, open(os.path.join(TMP, "sources.json"), "w",
+                         encoding="utf-8"), ensure_ascii=False)
+botmod.save_json("seen.json", {"guids": sorted(seen_gw),
+                               "last_check": None})
+_orig_build_gw = gf.build_feed
+_orig_pbf_gw = botmod.photo_bytes_for
+
+
+def _fake_build_gw(key, out_path, sources=None):
+    return [dict(it) for it in gw_items] if key == "giveaway-day" else []
+
+
+gf.build_feed = _fake_build_gw
+botmod.photo_bytes_for = lambda url, max_side=1280: None
+try:
+    api_gw = FakeAPI()
+    b_gw = botmod.Bot(api_gw, env={"TELEGRAM_CHAT_ID": "111"})
+    posted_gw = b_gw.check_and_post()
+finally:
+    gf.build_feed = _orig_build_gw
+    botmod.photo_bytes_for = _orig_pbf_gw
+check("T13f2 check re-posts the already-seen giveaway card",
+      posted_gw == 1
+      and any("MiniTool Video Converter 6.1" in s[-1]
+              for s in api_gw.sent),
+      f"posted={posted_gw}")
 next_html = (GIVEAWAY_HTML
              .replace("MiniTool Video Converter 6.1", "Another App 2.0")
              .replace("minitool-video-converter-6-1", "another-app-2-0")
              .replace("December 7, 2026", "December 8, 2026"))
 next_items = gf.parse_giveaway_list(
     next_html, "https://www.giveawayoftheday.com/")
-next_new = [it for it in next_items
-            if not (botmod.item_keys(it) & seen_gw)]
-check("T13g different day card: 1 new item",
-      len(next_items) == 1 and len(next_new) == 1
+check("T13g different day card: 1 item with distinct keys",
+      len(next_items) == 1
+      and not (botmod.item_keys(next_items[0]) & seen_gw)
       and next_items[0]["date"] == "2026-12-08"
       and next_items[0]["title"] == "Another App 2.0"
       and next_items[0]["link"] == "https://www.giveawayoftheday.com/"
@@ -1146,7 +1214,9 @@ check("T15e3 merge-state keeps theirs offset when ours has none",
       _m3.get("offset") == 42
       and _m3.get("last_check") == "2026-12-08T08:00:00Z", str(_m3))
 
-# T15f: إصلاح seen.json بتاع 8 ديسمبر — العنصران متسجّلان، والجديد لسه جديد
+# T15f: إصلاح seen.json بتاع 8 ديسمبر — العنصران متسجّلان في السجل،
+# والجديد لسه مش متسجّل (التسجيل نفسه صحيح؛ بس السجل مبقاش بيمنع
+# الإرسال — الفحص هيبعت العنصرين تاني برضه).
 _live_seen = {f"https://www.comss.ru/page.php?id={i}" for i in (
     10781, 12868, 13921, 15503, 15769, 16158, 16682, 18193, 18682,
     21885, 22183, 23141, 23226, 5230, 5232, 6791, 6922, 7968)}
@@ -1165,7 +1235,7 @@ _cm = {"guid": "https://www.giveawayoftheday.com/"
                "coolmuster-pdf-to-word-converter-2-3-3-3/"}
 _new = {"link": "https://www.comss.ru/page.php?id=99999",
         "guid": "comss-99999"}
-check("T15f repair dedup: both 8-Dec items seen, a new id still new",
+check("T15f repair: both 8-Dec items recorded in seen, new id not yet",
       bool(botmod.item_keys(_ab) & _repaired_exp)
       and bool(botmod.item_keys(_cm) & _repaired_exp)
       and not (botmod.item_keys(_new) & _repaired_exp)
@@ -1407,8 +1477,9 @@ check("T16d2 main() --poll exits 1 when an update failed",
               for e in _disk_d2.get("failed_updates", [])),
       f"code={_code_d2} failed={_disk_d2.get('failed_updates')}")
 
-# (e) process dies after one posted item -> the persisted item is NOT
-# reposted on the next run (only the unposted one goes out).
+# (e) process dies after one posted item -> the item stays recorded in
+# seen, but the next run re-posts it anyway (seen is record-only now)
+# along with the unposted one.
 _E_SRC = {"e-src": {"adapter": "generic",
                     "list_url": "https://example.com/",
                     "base": "https://example.com/",
@@ -1459,13 +1530,14 @@ try:
     _texts_e2 = [s[2] for s in api_e2.sent if s[0] == "message"]
 finally:
     gf.build_feed = _orig_build_e
-check("T16e crash after item 1: item 1 persisted + not reposted, "
-      "item 2 posts on next run",
-      posted_e1 == 1 and posted_e2 == 1
+check("T16e crash after item 1: item 1 persisted (recorded); next run "
+      "re-posts both items",
+      posted_e1 == 1 and posted_e2 == 2
       and "https://example.com/item-one" in _canon_e1
       and "https://example.com/item-two" not in _canon_e1
-      and len(_texts_e2) == 1 and "Item Two" in _texts_e2[0]
-      and not any("Item One" in t for t in _texts_e2),
+      and len(_texts_e2) == 2
+      and any("Item One" in t for t in _texts_e2)
+      and any("Item Two" in t for t in _texts_e2),
       f"posted1={posted_e1} posted2={posted_e2} sent2={_texts_e2}")
 
 # (f) first target succeeds, second fails -> first target gets NO

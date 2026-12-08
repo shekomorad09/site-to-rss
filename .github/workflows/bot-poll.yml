@@ -19,6 +19,7 @@ concurrency:
 jobs:
   poll:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -70,9 +71,10 @@ jobs:
             echo "::warning::Failed to dispatch check-feeds for window $KEY, will retry next cycle."
           fi
       - name: Commit changes
+        if: always()
         # push-state.sh: بيدفع الحالة، ولو حصل rebase conflict بيدمج
-        # bot-state.json وبيعاود المحاولة؛ ولو فشل في الآخر بيفشّل
-        # التشغيل بصوت عالي بدل ما يسكّت على ضياع الدفع.
+        # bot-state.json و seen.json وبيعاود المحاولة؛ ولو فشل في الآخر
+        # بيفشّل التشغيل بصوت عالي بدل ما يسكّت على ضياع الدفع.
         run: |
           bash .github/scripts/push-state.sh "Bot poll: $(date -u +%Y-%m-%dT%H:%M)"
       - name: Chain next poll

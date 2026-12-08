@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
 # Commit + push repo state safely. NEVER silently drops a push:
 # on a rebase conflict, bot-state.json is merged field-by-field
-# (merge-state.py: newest last_check/last_poll/offset from either
-# side wins) and any other conflicted file keeps our version; the
+# (merge-state.py: newest last_check/last_poll/last_check_attempt/
+# offset from either side wins) and seen.json is merged the same
+# way (merge-seen.py: union of guids, newest seen_at per guid),
+# and any other conflicted file keeps the UPSTREAM version; the
 # push is then retried. If the push still fails after 3 attempts
 # the job FAILS loudly (exit 1) instead of reporting success.
+#
+# Stage mapping during `git pull --rebase` (do NOT swap these):
+#   :2: is upstream (new main)      -> "theirs"
+#   :3: is the commit being replayed (our run) -> "ours"
 # Usage: push-state.sh "commit message"
 set -u
 MSG="${1:-Update state}"
@@ -27,8 +33,8 @@ for attempt in 1 2 3; do
   elif [ -d .git/rebase-merge ] || [ -d .git/rebase-apply ]; then
     echo "::warning::push-state: rebase conflict (attempt $attempt)"
     if git diff --name-only --diff-filter=U | grep -qx "bot-state.json"; then
-      git show :2:bot-state.json > /tmp/push-state-ours.json
-      git show :3:bot-state.json > /tmp/push-state-theirs.json
+      git show :3:bot-state.json > /tmp/push-state-ours.json
+      git show :2:bot-state.json > /tmp/push-state-theirs.json
       if python3 "$SCRIPT_DIR/merge-state.py" \
           /tmp/push-state-ours.json /tmp/push-state-theirs.json \
           bot-state.json; then
@@ -39,8 +45,29 @@ for attempt in 1 2 3; do
         exit 1
       fi
     fi
-    # Any other conflicted file: we are the state writer, keep ours.
-    for f in $(git diff --name-only --diff-filter=U); do
+    if git diff --name-only --diff-filter=U | grep -qx "seen.json"; then
+      git show :3:seen.json > /tmp/push-state-seen-ours.json
+      git show :2:seen.json > /tmp/push-state-seen-theirs.json
+      if python3 "$SCRIPT_DIR/merge-seen.py" \
+          /tmp/push-state-seen-ours.json /tmp/push-state-seen-theirs.json \
+          seen.json; then
+        git add seen.json
+      else
+        git rebase --abort
+        echo "::error::push-state: seen.json merge failed"
+        exit 1
+      fi
+    fi
+    # Any other conflicted file: keep the UPSTREAM version (stage :2:).
+    # Only the poll run modifies sources.json / templates.json /
+    # adapter-requests.json, and the *.xml feeds are derived files
+    # rebuilt on the next check — so the upstream copy is the
+    # correct one here, and silently keeping ours could resurrect
+    # a stale config or a stale feed. Loud on purpose.
+    # NOTE: during a rebase, --ours IS stage :2: (upstream, the
+    # branch we are rebasing onto); --theirs would be :3: (our run).
+    git diff --name-only --diff-filter=U | while IFS= read -r f; do
+      echo "::warning::push-state: $f conflict — keeping upstream version (only poll modifies this file / feeds are regenerable)"
       git checkout --ours -- "$f"
       git add "$f"
     done

@@ -33,6 +33,14 @@ from urllib.request import Request, urlopen
 from urllib.parse import urljoin
 import xml.etree.ElementTree as ET
 
+
+class FeedFetchError(Exception):
+    """The source's list page could not be fetched at all (network /
+    HTTP error). Raised by fetch_items so the caller can tell a
+    fetch failure apart from a genuinely empty result (which returns
+    [] and keeps the old XML file)."""
+
+
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:132.0) "
       "Gecko/20100101 Firefox/132.0")
 # مجلد السكربت نفسه — يشتغل من أي مكان (جهازك، أو GitHub Actions)
@@ -101,10 +109,18 @@ def normalize_date(s):
             continue
     m = re.search(r"(\d{4})-(\d{2})-(\d{2})", s)
     if m:
-        return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+        built = f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+        try:
+            return datetime.strptime(built, "%Y-%m-%d").strftime("%Y-%m-%d")
+        except ValueError:
+            return ""
     m = re.search(r"(\d{2})\.(\d{2})\.(\d{4})", s)
     if m:
-        return f"{m.group(3)}-{m.group(2)}-{m.group(1)}"
+        built = f"{m.group(3)}-{m.group(2)}-{m.group(1)}"
+        try:
+            return datetime.strptime(built, "%Y-%m-%d").strftime("%Y-%m-%d")
+        except ValueError:
+            return ""
     return ""
 
 
@@ -413,9 +429,19 @@ ADAPTERS = {
 
 
 def fetch_items(key, src):
-    """يسحب القسم ويرجع (items, how) — how: اسم الطريقة اللي اشتغلت."""
+    """يسحب القسم ويرجع (items, how) — how: اسم الطريقة اللي اشتغلت.
+
+    Raises FeedFetchError if the list page itself cannot be fetched
+    (network / HTTP error) — the caller must not mistake that for an
+    empty result. A failed *discovered* feed below is different: it
+    falls through to the generic reader by design.
+    """
     adapter = src.get("adapter", "generic")
-    html = decode_html(fetch(src["list_url"]))
+    try:
+        html = decode_html(fetch(src["list_url"]))
+    except Exception as e:
+        raise FeedFetchError(
+            f"fetch failed for {src['list_url']}: {e}") from e
     if adapter == "rss" or looks_like_feed(html):
         return parse_feed_xml(html, src["base"]), "rss-feed"
     if adapter == "comss":
@@ -482,7 +508,13 @@ def build_feed(key, out_path, sources=None):
         out.append(f"<link>{link}</link>")
         out.append(f"<guid isPermaLink=\"true\">{link}</guid>")
         if it.get("date"):
-            out.append(f"<pubDate>{rfc822(it['date'])}</pubDate>")
+            try:
+                out.append(f"<pubDate>{rfc822(it['date'])}</pubDate>")
+            except ValueError:
+                # تاريخ تالف وصل لحد هنا — يتساب من غير pubDate
+                # بدل ما يفشّل الفيد كله.
+                print(f"[{key}] WARNING: bad date {it['date']!r} "
+                      f"for {it['link']}, skipping pubDate")
         out.append(f"<description><![CDATA[{body}]]></description>")
         if img:
             length, ctype = head_info(img)
@@ -494,10 +526,12 @@ def build_feed(key, out_path, sources=None):
     out.append("</channel>")
     out.append("</rss>")
     xml = "\n".join(out) + "\n"
-    with open(out_path, "w", encoding="utf-8") as f:
+    # تحقق قبل الكتابة: لو الـ XML بايظ مينفعش يمسح القديم السليم.
+    ET.fromstring(xml)
+    tmp_path = out_path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
         f.write(xml)
-    # تحقق: الملف XML سليم؟
-    ET.parse(out_path)
+    os.replace(tmp_path, out_path)
     print(f"[{key}] OK -> {out_path} ({len(xml)} bytes, "
           f"{len(items)} items, valid XML)")
     return items

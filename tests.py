@@ -38,6 +38,15 @@ Tests:
       command clear pending; 🔧 adapter request records url + photo
       file_id in adapter-requests.json; unknown callback answered
       safely; poll loop handles callback_query + photo updates
+  T15 fixes for the 8 Dec 2026 incident (run 48024284390 lost its
+      push to a rebase conflict on bot-state.json, so 2 posted items
+      were never marked seen): poll() survives one failing update
+      without losing the offset; photo_bytes_for retries a reset
+      connection and refuses >10MB before reading; /check prefers a
+      registered custom adapter; next_check_utc knows the 08:30
+      check; merge-state.py keeps the newest field from either side;
+      the 8 Dec seen repair dedups both items; all workflows share
+      one concurrency group + push-state.sh and no silent skip
 """
 import json
 import os
@@ -842,6 +851,228 @@ check("T14l poll loop handles callback + text updates, offset advances",
       and any("الفحص الجاي" in s[2] for s in api_cb.sent
               if s[0] == "message")
       and set(_menu_data(_msgs(api_cb)[-1])) == MENU_ALL)
+
+# ------------------------------------------------------------------ T15
+# إصلاحات حادثة 8 ديسمبر 2026 (تشغيل 48024284390 ضيّع الدفع بسبب
+# rebase conflict على bot-state.json، فالعنصران اللي اتبعتوا ما
+# اتسجّلوش كمقروءة).
+import io as _io
+from PIL import Image as _PILImage
+
+# T15a: تحديث واحد بايظ مينفعش يوقّف باقي التحديثات ولا يضيّع الـ offset
+api_f = FakeAPI()
+api_f.updates = [
+    {"update_id": 9101, "message": {"chat": {"id": 111}, "text": "/menu"}},
+    {"update_id": 9102, "message": {"chat": {"id": 111}, "text": "/boom"}},
+    {"update_id": 9103, "message": {"chat": {"id": 111}, "text": "/list"}},
+]
+api_f.get_updates = lambda offset: api_f.updates
+b_f = botmod.Bot(api_f, env={})
+_orig_hm = b_f.handle_message
+
+
+def _boom_hm(chat_id, text):
+    if text == "/boom":
+        raise ValueError("boom")
+    return _orig_hm(chat_id, text)
+
+
+b_f.handle_message = _boom_hm
+n_f = b_f.poll()
+b_f.handle_message = _orig_hm
+disk_off = json.load(open(os.path.join(TMP, "bot-state.json"),
+                          encoding="utf-8")).get("offset")
+check("T15a poll survives one failing update, offset saved, rest handled",
+      n_f == 3 and b_f.state["offset"] == 9104 and disk_off == 9104
+      and any("المصادر" in s[2] for s in api_f.sent if s[0] == "message"),
+      f"n={n_f} offset={b_f.state['offset']}")
+
+# T15b: إعادة محاولة تحميل الصورة عند انقطاع الاتصال + رفض الضخم قبل القراءة
+_jpeg = _io.BytesIO()
+_PILImage.new("RGB", (40, 30), "red").save(_jpeg, "JPEG")
+_jpeg_bytes = _jpeg.getvalue()
+
+
+class _FakeResp:
+    def __init__(self, data, length=None):
+        self._data = data
+        self._length = length
+        self.read_called = False
+
+    @property
+    def headers(self):
+        class _H:
+            def __init__(self, length):
+                self._length = length
+
+            def get(self, k, default=None):
+                if k == "Content-Length" and self._length is not None:
+                    return str(self._length)
+                return default
+        return _H(self._length)
+
+    def read(self):
+        self.read_called = True
+        return self._data
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+_calls = {"n": 0}
+
+
+def _flaky_urlopen(req, timeout=30):
+    _calls["n"] += 1
+    if _calls["n"] <= 2:
+        raise URLError("simulated reset")
+    return _FakeResp(_jpeg_bytes)
+
+
+_orig_urlopen = botmod.urlopen
+botmod.urlopen = _flaky_urlopen
+_data = botmod.photo_bytes_for("https://cdn.example.com/cover.jpg")
+botmod.urlopen = _orig_urlopen
+check("T15b1 photo_bytes_for retries a reset connection (3rd try works)",
+      _data is not None and _data[:3] == b"\xff\xd8\xff"
+      and _calls["n"] == 3, f"calls={_calls['n']}")
+_big = _FakeResp(b"x", length=99999999)
+botmod.urlopen = lambda req, timeout=30: _big
+_data2 = botmod.photo_bytes_for("https://cdn.example.com/big.jpg")
+botmod.urlopen = _orig_urlopen
+check("T15b2 photo_bytes_for refuses >10MB before reading the body",
+      _data2 is None and not _big.read_called)
+
+# T15c: /check بيفضّل المحوّل المخصوص المسجّل على القارئ العام
+_prev_fetch2 = gf.fetch
+
+
+def _fetch_gw2(url, timeout=30):
+    if "giveawayoftheday.com" in url:
+        return GIVEAWAY_HTML.encode("utf-8")
+    return _prev_fetch2(url, timeout)
+
+
+gf.fetch = _fetch_gw2
+b.sources["giveaway-day"] = {
+    "adapter": "giveaway",
+    "list_url": "https://www.giveawayoftheday.com/",
+    "base": "https://www.giveawayoftheday.com/",
+}
+items_c, how_c, feed_c = b.check_url("https://www.giveawayoftheday.com/")
+check("T15c1 check_url prefers the registered giveaway adapter",
+      how_c == "custom-adapter" and len(items_c) == 1
+      and items_c[0]["title"] == "MiniTool Video Converter 6.1",
+      f"how={how_c} n={len(items_c)}")
+b.handle_message(111, "/check https://www.giveawayoftheday.com/")
+check("T15c2 /check on giveaway reports the daily card, not nav links",
+      "محوّل مخصوص" in last_reply()
+      and "MiniTool Video Converter 6.1" in last_reply(),
+      last_reply()[:100])
+gf.fetch = _prev_fetch2
+
+# T15d: مواعيد الفحص التلاتة في /status
+from datetime import datetime as _dt
+check("T15d next_check_utc knows 06:00 / 08:30 / 18:00",
+      botmod.next_check_utc(_dt(2026, 12, 8, 5, 0, tzinfo=timezone.utc))
+      == "06:00"
+      and botmod.next_check_utc(_dt(2026, 12, 8, 7, 0,
+                                     tzinfo=timezone.utc)) == "08:30"
+      and botmod.next_check_utc(_dt(2026, 12, 8, 8, 15,
+                                     tzinfo=timezone.utc)) == "08:30"
+      and botmod.next_check_utc(_dt(2026, 12, 8, 9, 0,
+                                     tzinfo=timezone.utc)) == "18:00"
+      and botmod.next_check_utc(_dt(2026, 12, 8, 17, 59,
+                                     tzinfo=timezone.utc)) == "18:00"
+      and botmod.next_check_utc(_dt(2026, 12, 8, 19, 0,
+                                     tzinfo=timezone.utc)) == "06:00 غداً")
+
+# T15e: دمج bot-state.json بيحتفظ بأحدث قيمة من الطرفين
+import subprocess as _sp
+_merge = os.path.join(SRC, ".github", "scripts", "merge-state.py")
+_o = os.path.join(TMP, "merge-ours.json")
+_t = os.path.join(TMP, "merge-theirs.json")
+_m = os.path.join(TMP, "merge-out.json")
+json.dump({"allowed_chat_ids": [111],
+           "last_check": "2026-12-08T08:56:42Z",
+           "last_poll": "2026-12-08T08:50:00Z", "offset": 100,
+           "pending": {"111": {"kind": "add"}}},
+          open(_o, "w", encoding="utf-8"))
+json.dump({"allowed_chat_ids": [111, 222],
+           "last_check": "2026-12-08T06:56:37Z",
+           "last_poll": "2026-12-08T08:56:09Z", "offset": 105},
+          open(_t, "w", encoding="utf-8"))
+_r = _sp.run([sys.executable, _merge, _o, _t, _m],
+             capture_output=True, text=True)
+_merged = json.load(open(_m, encoding="utf-8"))
+check("T15e1 merge-state keeps newest field from either side",
+      _r.returncode == 0
+      and _merged["last_check"] == "2026-12-08T08:56:42Z"
+      and _merged["last_poll"] == "2026-12-08T08:56:09Z"
+      and _merged["offset"] == 105
+      and _merged["allowed_chat_ids"] == [111, 222]
+      and _merged["pending"] == {"111": {"kind": "add"}},
+      str(_merged))
+_r2 = _sp.run([sys.executable, _merge, _t, _o, _m],
+              capture_output=True, text=True)
+_merged2 = json.load(open(_m, encoding="utf-8"))
+check("T15e2 merge-state is symmetric (poll-vs-check either way)",
+      _r2.returncode == 0
+      and _merged2["last_check"] == "2026-12-08T08:56:42Z"
+      and _merged2["last_poll"] == "2026-12-08T08:56:09Z"
+      and _merged2["offset"] == 105, str(_merged2))
+
+# T15f: إصلاح seen.json بتاع 8 ديسمبر — العنصران متسجّلان، والجديد لسه جديد
+_live_seen = {f"https://www.comss.ru/page.php?id={i}" for i in (
+    10781, 12868, 13921, 15503, 15769, 16158, 16682, 18193, 18682,
+    21885, 22183, 23141, 23226, 5230, 5232, 6791, 6922, 7968)}
+_repaired = _live_seen | {
+    "https://www.giveawayoftheday.com/minitool-video-converter-6-1",
+    "https://www.giveawayoftheday.com/minitool-video-converter-6-1/",
+    "https://www.comss.ru/page.php?id=23312",
+    "https://www.giveawayoftheday.com/coolmuster-pdf-to-word-converter-2-3-3-3/",
+}
+# زي check_and_post بالظبط: كل مفتاح مخزّن بيتوسّع بصيغته الموحّدة
+_repaired_exp = _repaired | {botmod.canonical_link(s) for s in _repaired}
+_ab = {"link": "https://www.comss.ru/page.php?id=23312"}
+_cm = {"guid": "https://www.giveawayoftheday.com/"
+               "coolmuster-pdf-to-word-converter-2-3-3-3/",
+       "link": "https://www.giveawayoftheday.com/"
+               "coolmuster-pdf-to-word-converter-2-3-3-3/"}
+_new = {"link": "https://www.comss.ru/page.php?id=99999",
+        "guid": "comss-99999"}
+check("T15f repair dedup: both 8-Dec items seen, a new id still new",
+      bool(botmod.item_keys(_ab) & _repaired_exp)
+      and bool(botmod.item_keys(_cm) & _repaired_exp)
+      and not (botmod.item_keys(_new) & _repaired_exp)
+      and len(_repaired) == 22, f"repaired={len(_repaired)}")
+
+# T15g: الووركفلوهات — مجموعة concurrency واحدة + push-state.sh
+import yaml as _yaml
+_wf = {}
+for _name in ("bot-poll.yml", "check-feeds.yml", "weekly-maintenance.yml"):
+    _p = os.path.join(SRC, ".github", "workflows", _name)
+    _raw = open(_p, encoding="utf-8").read()
+    _wf[_name] = (_yaml.safe_load(_raw), _raw)
+check("T15g1 all workflows share one concurrency group, never cancelled",
+      all(d.get("concurrency", {}).get("group") == "site-to-rss-state"
+          and d.get("concurrency", {}).get("cancel-in-progress") is False
+          for d, _ in _wf.values()))
+_cf = _wf["check-feeds.yml"][0]
+_on = _cf.get(True, _cf.get("on", {}))
+_crons = [s.get("cron") for s in _on.get("schedule", [])]
+check("T15g2 check-feeds has 06:00 + 08:30 + 18:00 UTC crons",
+      set(_crons) == {"0 6 * * *", "30 8 * * *", "0 18 * * *"},
+      str(_crons))
+_bp_raw = _wf["bot-poll.yml"][1]
+check("T15g3 bot-poll dispatches the 08:30 window with marker -08",
+      "08:3[0-9]|08:4[0-4])" in _bp_raw and ")-08\"" in _bp_raw)
+check("T15g4 every commit step uses push-state.sh, no silent skip left",
+      all("push-state.sh" in raw for _, raw in _wf.values())
+      and all("skipping push" not in raw for _, raw in _wf.values()))
 
 print()
 print(f"TOTAL: {len(PASS)} passed, {len(FAIL)} failed")

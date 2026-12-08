@@ -1,0 +1,70 @@
+name: Poll watchdog
+
+on:
+  schedule:
+    # كل 10 دقايق — يتأكد إن سلسلة الـ poll لسه شغالة، ولو وقفت
+    # يطلقها من جديد. السلسلة الذاتية في bot-poll.yml هي الأساس،
+    # وده شبكة أمان ليها.
+    - cron: "*/10 * * * *"
+  workflow_dispatch: # تشغيل يدوي من زر Run workflow
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  watchdog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Check last poll and restart if stale
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # last_poll من آخر نسخة ملتزمة من bot-state.json (الـ poll
+          # بيحدّثها كل دورة). العمر بالدقايق؛ -1 يعني مفقود أو
+          # مش قابل للتحليل — وفي الحالة دي نطلق تشغيل جديد بصوت
+          # عالي بدل ما نعمل ولا حاجة.
+          AGE_MIN=$(python3 - <<'EOF'
+          import json
+          from datetime import datetime, timezone
+          try:
+              raw = json.load(open("bot-state.json")).get("last_poll") or ""
+              dt = datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(
+                  tzinfo=timezone.utc)
+              print(int((datetime.now(timezone.utc) - dt)
+                        .total_seconds() // 60))
+          except Exception:
+              print(-1)
+          EOF
+          )
+          if [ "$AGE_MIN" -ge 0 ] && [ "$AGE_MIN" -lt 20 ]; then
+            echo "last_poll is fresh ($AGE_MIN min ago), watchdog does nothing."
+            exit 0
+          fi
+          if [ "$AGE_MIN" -lt 0 ]; then
+            echo "::warning::Watchdog: last_poll missing or unparseable in bot-state.json — dispatching bot-poll anyway."
+          else
+            echo "::warning::Watchdog: last_poll is stale ($AGE_MIN min ago) — checking for a running poll."
+          fi
+          RUNNING=$(gh api "repos/${{ github.repository }}/actions/workflows/bot-poll.yml/runs?per_page=5" --jq '[.workflow_runs[] | select(.status == "in_progress" or .status == "queued")] | length' 2>/dev/null || echo "unknown")
+          case "$RUNNING" in
+            ""|unknown)
+              echo "::warning::Watchdog: could not list bot-poll runs, dispatching anyway."
+              ;;
+            0)
+              ;;
+            *)
+              echo "healthy poll in progress, no dispatch ($RUNNING run(s) in progress/queued)."
+              exit 0
+              ;;
+          esac
+          if gh workflow run bot-poll.yml --ref main --repo "${{ github.repository }}"; then
+            echo "::warning::Watchdog dispatched bot-poll (last_poll was stale/missing)."
+          else
+            echo "::error::Watchdog failed to dispatch bot-poll."
+            exit 1
+          fi

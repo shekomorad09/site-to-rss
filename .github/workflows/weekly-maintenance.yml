@@ -12,7 +12,7 @@ permissions:
 # نفس مجموعة الـ concurrency بتاعة باقي التشغيلات اللي بتكتب state
 # (شوف check-feeds.yml) — مفيش تشغيلين بيكتبوا في نفس الوقت.
 concurrency:
-  group: site-to-rss-state
+  group: weekly-maintenance
   cancel-in-progress: false
 
 jobs:

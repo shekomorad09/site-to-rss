@@ -6,13 +6,13 @@ Runs inside GitHub Actions (two workflows):
     bot-poll.yml   — every 5 min: getUpdates, handle commands.
     check-feeds.yml — three times daily 06:00 + 08:30 + 18:00 UTC
                       (= 08:00 + 10:30 + 20:00 EET):
-                      regenerate feeds, post NEW items to the DM.
+                      regenerate feeds, post all current items to the DM.
 
 Stdlib only — raw Telegram Bot API calls via urllib, no python-telegram-bot.
 
 Usage:
     python3 bot.py --poll    # one getUpdates round (no long polling)
-    python3 bot.py --check   # regenerate feeds + post new items
+    python3 bot.py --check   # regenerate feeds + post all current items
 
 Env:
     TELEGRAM_BOT_TOKEN  — bot token (GitHub secret; never in code/logs)
@@ -25,7 +25,8 @@ State files (in the repo, committed by the workflows):
     sources.json    — sources (edited by /add and /remove)
     templates.json  — post templates, {title} {date} {views} {description}
                       {link} {image}
-    seen.json       — guids already posted (so nothing is sent twice),
+    seen.json       — guids already posted (record only: every check
+                      posts all current items again),
                       + seen_at timestamps + per-target deliveries
                       + last_check / last_check_attempt
     bot-state.json  — getUpdates offset + allowed chat ids + last runs
@@ -339,12 +340,12 @@ TRACKING_PARAMS = {"utm_source", "utm_medium", "utm_campaign", "utm_term",
 
 
 def canonical_link(url):
-    """Normalize a link for dedup: lowercase scheme+host, drop the
-    fragment, drop a trailing slash from the path, and strip known
-    tracking params (utm_*, fbclid). Nothing else is touched: the
-    remaining query params keep their original order, the path keeps
-    its case, and http/https stay distinct (no scheme merging).
-    Returns '' for an empty URL."""
+    """Normalize a link for item identity (recording): lowercase
+    scheme+host, drop the fragment, drop a trailing slash from the
+    path, and strip known tracking params (utm_*, fbclid). Nothing
+    else is touched: the remaining query params keep their original
+    order, the path keeps its case, and http/https stay distinct
+    (no scheme merging). Returns '' for an empty URL."""
     url = (url or "").strip()
     if not url:
         return ""
@@ -365,10 +366,11 @@ def canonical_link(url):
 
 def item_keys(item):
     """Every identifier an item is known by: its feed guid (if any) and
-    its canonical link. An item counts as already-sent if ANY key is in
-    seen — so a duplicate feed with different guids (miraxd's comss-N
-    vs the comss page URLs) is still caught by its link, and a feed
-    whose link changes is still caught by its guid."""
+    its canonical link. Both keys are recorded in seen when the item
+    is posted — so a duplicate feed with different guids (miraxd's
+    comss-N vs the comss page URLs) is still recorded under the same
+    link, and a feed whose link changes is still recorded under its
+    guid. Record only: seen is never consulted to skip an item."""
     keys = set()
     guid = (item.get("guid") or "").strip()
     if guid:
@@ -519,7 +521,7 @@ class Bot:
                    "  المتغيرات: {title} {date} {views} {description} "
                    "{link} {image}\n"
                    "/preview — معاينة آخر خبر بالقالب الحالي\n"
-                   "/run — حدّث الفيدات دلوقتي وابعت الجديد\n"
+                   "/run — حدّث الفيدات دلوقتي وابعت كل العناصر الحالية\n"
                    "/status — حالة المصادر وآخر فحص\n"
                    "/menu — قايمة الأزرار\n"
                    "/cancel — إلغاء أي خطوة انتظار (زي إرسال رابط)\n"
@@ -701,10 +703,12 @@ class Bot:
             "template": "default",
         }
         # Seed FIRST, before the trial: the source's current items
-        # (keys + seen_at) count as read now, so the next check only
-        # posts genuinely new items. Seeding after the trial used to
-        # mean a trial failure left the source unseeded — and the
-        # next check flooded the DM with the ~15 current items.
+        # (keys + seen_at) count as read now, for the record only —
+        # seen no longer gates the next check (every check posts all
+        # current items since 8 Dec 2026). Seeding before the trial
+        # still matters: a trial failure used to leave the source
+        # unseeded, and the record is what /status counts and what
+        # the weekly maintenance prunes.
         # The write happens in this same poll run, so the workflow's
         # Commit changes step saves it in the repo.
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -724,7 +728,7 @@ class Bot:
                    f"الفيد هيظهر بعد أول فحص: {PAGES_BASE}/{key}.xml\n"
                    f"أو شغّل /run دلوقتي.\n"
                    f"سجّلت الأخبار الحالية كمقروءة ✅ — "
-                   f"الفحص الجاي هيبعت الجديد بس.")
+                   f"الفحص الجاي هيبعت كل العناصر الحالية من جديد.")
         self.reply(chat_id, self.verdict_text(items, how, feed_url))
         try:
             self.send_trial(chat_id, items[0])
@@ -815,8 +819,8 @@ class Bot:
         self.reply(chat_id, "بحدّث الفيدات دلوقتي…")
         posted = self.check_and_post()
         self.reply(chat_id,
-                   f"خلص ✅ بعت {posted} بوست جديد." if posted
-                   else "خلص ✅ مفيش جديد.")
+                   f"خلص ✅ بعت {posted} بوست." if posted
+                   else "خلص ✅ مفيش عناصر حالياً.")
 
     def cmd_status(self, chat_id):
         last = self.state.get("last_check") or "لسه مفيش فحص"
@@ -1139,18 +1143,20 @@ class Bot:
             seen_at.setdefault(g, fallback)
 
     def check_and_post(self):
-        """Regenerate all feeds, post items whose guid is not in seen.json.
-        An item counts as already-sent if its guid OR its canonical link
-        is in seen — so a second feed of the same content with different
-        guids (miraxd's comss-N vs the comss page URLs) posts nothing.
+        """Regenerate all feeds and post ALL current items to the DM.
+        No-repeat rule deleted 8 Dec 2026: seen.json is record-only —
+        every check posts every current item again, even if its keys
+        are already in seen. An item's keys are its guid and its
+        canonical link (item_keys), both recorded in seen when posted.
         Delivery is per target chat: a chat that already got the item
-        (seen["deliveries"]) is skipped, a failed chat is retried next
-        run, and the item is only marked seen once EVERY target got it
-        — so a failure to one chat never loses the item, and a success
-        to one chat is never repeated. Returns the number of posted
+        in this delivery attempt (seen["deliveries"]) is skipped, a
+        failed chat is retried next run, and the item is only marked
+        seen once EVERY target got it — so a failure to one chat never
+        loses the item, and a success to one chat is never repeated
+        within the same delivery. Returns the number of posted
         items. Never marks items seen unless they were actually
         delivered (or there is nowhere to send them to yet — then they
-        stay unseen for the next run)."""
+        stay unrecorded for the next run)."""
         self.check_failures = []
         sources = gf.load_sources()
         self.sources = sources
@@ -1174,7 +1180,8 @@ class Bot:
         self._backfill_seen_at()
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         # seen يحوي معرّفات قديمة (روابط خام) وجديدة (معرّفات + روابط
-        # موحّدة): قارن بالصيغتين عشان القديم يفضل يتطابق.
+        # موحّدة): وسّع بالصيغتين عشان التسجيل يفضل متسق — المقارنة
+        # نفسها اتلغت (seen سجل فقط من 8 ديسمبر 2026).
         seen_guids = set()
         for s in self.seen.get("guids", []):
             seen_guids.add(s)
@@ -1206,8 +1213,6 @@ class Bot:
                                                          DEFAULT_TEMPLATE))
             for it in items:
                 keys = item_keys(it)
-                if keys & seen_guids:
-                    continue
                 if not can_post:
                     continue
                 did = delivery_id(it)
@@ -1240,7 +1245,7 @@ class Bot:
             self.seen["last_check"] = now
             self.state["last_check"] = now
         self.save_state()
-        print(f"check: {posted} new items posted; "
+        print(f"check: {posted} items posted; "
               f"failures: {self.check_failures or 'none'}; "
               f"text fallbacks: {text_fallbacks}")
         return posted

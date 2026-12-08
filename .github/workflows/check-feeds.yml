@@ -14,13 +14,12 @@ on:
 permissions:
   contents: write
 
-# كل التشغيلات اللي بتكتب state في الريبو (poll / check / صيانة)
-# بتتشارك نفس المجموعة فمستحيل تشغيلان يتداخلا: تشغيل الفحص
-# مبيبدأش غير بعد ما تشغيل الـ poll يخلص ويدفع حالته، فمفيش
-# rebase conflict على bot-state.json تاني. cancel-in-progress: false
-# عشان التشغيل اللي في الانتظار يتنفذ مش يتلغي.
+# كل ووركفلو ليه مجموعته الخاصة: تشغيل فحص في الانتظار مبيتلغيش
+# لما سلسلة الـ poll تطلق تشغيل poll جديد (ده اللي لغى فحص إعادة
+# الإرسال 48028727889). التعارض على bot-state.json بيتحل بسكربت
+# push-state.sh (دمج + إعادة محاولة) مش بالتسلسل.
 concurrency:
-  group: site-to-rss-state
+  group: check-feeds
   cancel-in-progress: false
 
 jobs:

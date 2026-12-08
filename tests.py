@@ -5,6 +5,13 @@ Runs in an isolated temp copy of the project (never touches the real
 sources.json / seen.json / bot-state.json). No real Telegram token:
 all Bot API calls go through a FakeAPI that records them.
 
+SRC is the directory containing this file (pathlib), so the suite
+measures the tree it lives in and runs from a fresh clone — never
+from a hardcoded developer path. State fixtures are PRISTINE
+(written fresh into TMP): the repo's live bot-state.json already
+contains allowed_chat_ids, which would break /start self-registration
+tests, and the live seen.json would pollute dedup tests.
+
 Tests:
   T1  py_compile on generate_feed.py and bot.py
   T2  refactored comss regen == current comss-club.xml (ignoring
@@ -22,9 +29,11 @@ Tests:
       zero items, missing URL
   T10 /add sends verdict + instant trial; zero-item /add sends no trial
   T11 prune_seen keeps newest 200 with structure preserved (dict,
-      flat list, per-source dict, under-limit) + README Status update
+      flat list, per-source dict, under-limit) + README Status update;
+      prune_guids with seen_at keeps the NEWEST 200 by timestamp
+      (missing = epoch) and prune_seen prunes v2 dicts consistently
   T12 no-repeat rule: dedup by guid OR canonical link (new guid +
-      seen link excluded), /add seeds current items after the trial,
+      seen link excluded), /add seeds current items BEFORE the trial,
       following check posts 0 while a genuinely new item still posts;
       live miraxd case: 15 items, 0 new against comss-club seen URLs
   T13 giveaway adapter: parse the daily card fixture into exactly 1
@@ -41,12 +50,28 @@ Tests:
   T15 fixes for the 8 Dec 2026 incident (run 48024284390 lost its
       push to a rebase conflict on bot-state.json, so 2 posted items
       were never marked seen): poll() survives one failing update
-      without losing the offset; photo_bytes_for retries a reset
-      connection and refuses >10MB before reading; /check prefers a
-      registered custom adapter; next_check_utc knows the 08:30
-      check; merge-state.py keeps the newest field from either side;
-      the 8 Dec seen repair dedups both items; all workflows share
-      one concurrency group + push-state.sh and no silent skip
+      without losing the offset AND dead-letters it in failed_updates;
+      photo_bytes_for retries a reset connection and refuses >10MB
+      before reading; /check prefers a registered custom adapter
+      (4-tuple incl. adapter_id); next_check_utc knows the 08:30
+      check; merge-state.py keeps the newest field from either side
+      (incl. last_check_attempt, int-only offset); the 8 Dec seen
+      repair dedups both items; the three workflows have SEPARATE
+      concurrency groups (bot-poll / check-feeds /
+      weekly-maintenance), cancel-in-progress false, `if: always()`
+      on every Commit step, and the stated timeouts
+  T16 regression tests for the fix round (see the T16 section):
+      rebase merges (bot-state pending wins, seen union + seen_at max
+      + deliveries union, unrelated-file upstream path), poll
+      dead-letter + main() exit 1, crash-after-first-item no-repost,
+      per-target delivery no-duplicate, same-host section adapter,
+      custom-adapter /add stays custom, trial failure still seeds,
+      >200 GUIDs newest-by-seen_at end to end, empty feed vs fetch
+      failure, Telegram 429 retry, text_fallback / text statuses,
+      max-length trial within cap, pending_cleared + failed_updates
+      cap, atomic save_json, build_feed validates before writing,
+      normalize_date rejects bad dates, watchdog YAML, /status unique
+      count, check_url 4-tuples
 """
 import json
 import os
@@ -56,14 +81,28 @@ import shutil
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
+from pathlib import Path
+from urllib.error import URLError
 
-SRC = "/home/hatch/workspace/rss-project"
+# SRC = the tree this file lives in — never a hardcoded developer path.
+SRC = str(Path(__file__).resolve().parent)
 TMP = tempfile.mkdtemp(prefix="rss-test-")
+print(f"SRC={SRC}")
+print(f"TMP={TMP}")
 for f in ("bot.py", "generate_feed.py", "maintenance.py", "README.md",
-          "sources.json", "templates.json", "seen.json", "bot-state.json",
+          "sources.json", "templates.json",
           "comss-club.xml", "comss-club-dec.html", "miraxd-club.xml",
           "giveaway-day.html"):
     shutil.copy(os.path.join(SRC, f), os.path.join(TMP, f))
+# PRISTINE state (never the repo's live files): live bot-state.json
+# already contains allowed_chat_ids [97100210], which would break
+# /start self-registration, and live seen.json would pollute dedup.
+with open(os.path.join(TMP, "bot-state.json"), "w",
+          encoding="utf-8") as fh:
+    json.dump({"offset": 0, "allowed_chat_ids": [], "last_check": None,
+               "last_poll": None}, fh)
+with open(os.path.join(TMP, "seen.json"), "w", encoding="utf-8") as fh:
+    json.dump({"guids": [], "last_check": None}, fh)
 sys.path.insert(0, TMP)
 import generate_feed as gf  # noqa: E402
 import bot as botmod  # noqa: E402
@@ -470,10 +509,48 @@ check("T11g README Status updated in place, once only",
       and "المصادر المسجلة: 5" in text2
       and "2026-12-07" not in text2
       and "## إزاي بيشتغل لوحده" in text2)
+# (ح) prune_guids بـ seen_at: الـ 200 الأحدث حسب التايمستامب، مش حسب
+# ترتيب القايمة ولا الترتيب الأبجدي — معرّف أبجدياً مبكّر لكنه الأحدث
+# لازم يفضل، والأقدم (حتى لو أبجدياً متأخر) يتحذف.
+_guids_251 = [f"g-{i:03d}" for i in range(250)] + ["aaa-first"]
+_seen_at_251 = {f"g-{i:03d}":
+                f"2026-12-08T{i // 60:02d}:{i % 60:02d}:00Z"
+                for i in range(250)}
+_seen_at_251["aaa-first"] = "2026-12-09T00:00:00Z"
+_kept_251 = maint.prune_guids(_guids_251, _seen_at_251, keep=200)
+check("T11h prune_guids(seen_at) keeps 200 NEWEST incl. alpha-early one",
+      len(_kept_251) == 200 and _kept_251 == sorted(_kept_251)
+      and "aaa-first" in _kept_251
+      and "g-050" not in _kept_251 and "g-051" in _kept_251
+      and "g-249" in _kept_251,
+      f"kept={len(_kept_251)} first={_kept_251[:2]}")
+# (ط) prune_seen على dict من صيغة v2: guids + seen_at + deliveries
+# بيتقصّوا مع بعض باستمرار — المحذوف من guids يتحذف من الاتنين.
+_v2 = {"guids": list(_guids_251), "seen_at": dict(_seen_at_251),
+       "deliveries": {"g-000": {"111": "sent"},
+                      "aaa-first": {"111": "sent"},
+                      "g-100": {"111": "sent"}},
+       "last_check": "2026-12-08T00:00:00Z"}
+_new_v2, _rem_v2 = maint.prune_seen(_v2)
+check("T11i prune_seen v2 prunes guids+seen_at+deliveries consistently",
+      _rem_v2 == 51 and len(_new_v2["guids"]) == 200
+      and "aaa-first" in _new_v2["guids"]
+      and set(_new_v2["seen_at"]) == set(_new_v2["guids"])
+      and "g-000" not in _new_v2["deliveries"]
+      and "aaa-first" in _new_v2["deliveries"]
+      and "g-100" in _new_v2["deliveries"]
+      and _new_v2["last_check"] == "2026-12-08T00:00:00Z",
+      f"removed={_rem_v2}")
+# (ي) legacy من غير seen_at خالص: بيفضل سلوك الذيل القديم.
+_legacy = maint.prune_guids([f"u{i}" for i in range(250)])
+check("T11j prune_guids without seen_at keeps the tail (legacy)",
+      len(_legacy) == 200 and _legacy[0] == "u50"
+      and _legacy[-1] == "u249")
 
 # ------------------------------------------------------------------ T12
 # قاعدة عدم التكرار: عنصر يُحسب مبعوتاً لو معرّفه أو رابطه الموحّد في
-# seen — و /add بيسجّل عناصر المصدر الحالية بعد التجربة الفورية.
+# seen — و /add بيسجّل عناصر المصدر الحالية قبل التجربة الفورية
+# (seed-first: لو التجربة فشلت، التسجيل يفضل قائم — شوف T16i).
 check("T12a canonical_link normalizes scheme/host/fragment/slash",
       botmod.canonical_link("https://EXAMPLE.com/p/1#frag") ==
       "https://example.com/p/1"
@@ -483,6 +560,21 @@ check("T12a canonical_link normalizes scheme/host/fragment/slash",
           "https://www.comss.ru/page.php?id=16682") ==
       "https://www.comss.ru/page.php?id=16682"
       and botmod.canonical_link("") == "")
+check("T12a2 canonical_link strips tracking params, keeps order/case",
+      botmod.canonical_link(
+          "https://example.com/P?A=1&utm_source=x&B=2") ==
+      "https://example.com/P?A=1&B=2"
+      and botmod.canonical_link(
+          "https://example.com/p?utm_medium=a&fbclid=zzz&id=5") ==
+      "https://example.com/p?id=5"
+      and botmod.canonical_link(
+          "https://example.com/p?utm_campaign=c&utm_term=t"
+          "&utm_content=n") == "https://example.com/p")
+check("T12a3 canonical_link keeps http/https distinct, path case",
+      botmod.canonical_link("http://example.com/p") !=
+      botmod.canonical_link("https://example.com/p")
+      and botmod.canonical_link("HTTPS://Example.COM/P/") ==
+      "https://example.com/P")
 check("T12b item_keys = guid + canonical link (or link only)",
       botmod.item_keys({"guid": "comss-16682",
                         "link": "https://www.comss.ru/page.php?id=16682"}) ==
@@ -542,7 +634,7 @@ check("T12e new guid + already-seen link is excluded from check",
       f"posted={posted_dup} sent={len(api3.sent)}")
 gf.build_feed = _orig_build_feed
 
-# (ب/ج) /add بيسجّل بعد التجربة، والفحص اللي بعده بيبعت 0،
+# (ب/ج) /add بيسجّل (seed) قبل التجربة، والفحص اللي بعده بيبعت 0،
 # والخبر الجديد فعلاً (معرّف + رابط جديدين) بيتبعت
 api4 = FakeAPI()
 b4 = botmod.Bot(api4, env={})
@@ -859,7 +951,8 @@ check("T14l poll loop handles callback + text updates, offset advances",
 import io as _io
 from PIL import Image as _PILImage
 
-# T15a: تحديث واحد بايظ مينفعش يوقّف باقي التحديثات ولا يضيّع الـ offset
+# T15a: تحديث واحد بايظ مينفعش يوقّف باقي التحديثات ولا يضيّع الـ offset —
+# بيتسجّل dead-letter في failed_updates و الـ offset بيعدّي من فوقه.
 api_f = FakeAPI()
 api_f.updates = [
     {"update_id": 9101, "message": {"chat": {"id": 111}, "text": "/menu"}},
@@ -881,11 +974,17 @@ b_f.handle_message = _boom_hm
 n_f = b_f.poll()
 b_f.handle_message = _orig_hm
 disk_off = json.load(open(os.path.join(TMP, "bot-state.json"),
-                          encoding="utf-8")).get("offset")
+                          encoding="utf-8"))
 check("T15a poll survives one failing update, offset saved, rest handled",
-      n_f == 3 and b_f.state["offset"] == 9104 and disk_off == 9104
+      n_f == 3 and b_f.state["offset"] == 9104 and disk_off.get("offset") == 9104
       and any("المصادر" in s[2] for s in api_f.sent if s[0] == "message"),
       f"n={n_f} offset={b_f.state['offset']}")
+check("T15a2 failing update dead-lettered in failed_updates on disk",
+      b_f.poll_failures == 1
+      and any(e.get("update_id") == 9102
+              for e in disk_off.get("failed_updates", []))
+      and disk_off.get("failed_updates", [{}])[0].get("update_id") == 9102,
+      str(disk_off.get("failed_updates")))
 
 # T15b: إعادة محاولة تحميل الصورة عند انقطاع الاتصال + رفض الضخم قبل القراءة
 _jpeg = _io.BytesIO()
@@ -946,7 +1045,8 @@ botmod.urlopen = _orig_urlopen
 check("T15b2 photo_bytes_for refuses >10MB before reading the body",
       _data2 is None and not _big.read_called)
 
-# T15c: /check بيفضّل المحوّل المخصوص المسجّل على القارئ العام
+# T15c: /check بيفضّل المحوّل المخصوص المسجّل على القارئ العام —
+# check_url بترجع 4-tuple (items, how, feed_url, adapter_id).
 _prev_fetch2 = gf.fetch
 
 
@@ -962,11 +1062,14 @@ b.sources["giveaway-day"] = {
     "list_url": "https://www.giveawayoftheday.com/",
     "base": "https://www.giveawayoftheday.com/",
 }
-items_c, how_c, feed_c = b.check_url("https://www.giveawayoftheday.com/")
+items_c, how_c, feed_c, adapter_c = b.check_url(
+    "https://www.giveawayoftheday.com/")
 check("T15c1 check_url prefers the registered giveaway adapter",
       how_c == "custom-adapter" and len(items_c) == 1
-      and items_c[0]["title"] == "MiniTool Video Converter 6.1",
-      f"how={how_c} n={len(items_c)}")
+      and items_c[0]["title"] == "MiniTool Video Converter 6.1"
+      and adapter_c == "giveaway"
+      and feed_c == "https://www.giveawayoftheday.com/",
+      f"how={how_c} n={len(items_c)} adapter={adapter_c}")
 b.handle_message(111, "/check https://www.giveawayoftheday.com/")
 check("T15c2 /check on giveaway reports the daily card, not nav links",
       "محوّل مخصوص" in last_reply()
@@ -990,7 +1093,8 @@ check("T15d next_check_utc knows 06:00 / 08:30 / 18:00",
       and botmod.next_check_utc(_dt(2026, 12, 8, 19, 0,
                                      tzinfo=timezone.utc)) == "06:00 غداً")
 
-# T15e: دمج bot-state.json بيحتفظ بأحدث قيمة من الطرفين
+# T15e: دمج bot-state.json بيحتفظ بأحدث قيمة من الطرفين — بما فيها
+# last_check_attempt — والـ offset بياخد max الأعداد الصحيحة بس.
 import subprocess as _sp
 _merge = os.path.join(SRC, ".github", "scripts", "merge-state.py")
 _o = os.path.join(TMP, "merge-ours.json")
@@ -998,12 +1102,16 @@ _t = os.path.join(TMP, "merge-theirs.json")
 _m = os.path.join(TMP, "merge-out.json")
 json.dump({"allowed_chat_ids": [111],
            "last_check": "2026-12-08T08:56:42Z",
-           "last_poll": "2026-12-08T08:50:00Z", "offset": 100,
+           "last_poll": "2026-12-08T08:50:00Z",
+           "last_check_attempt": "2026-12-08T08:56:00Z",
+           "offset": 100,
            "pending": {"111": {"kind": "add"}}},
           open(_o, "w", encoding="utf-8"))
 json.dump({"allowed_chat_ids": [111, 222],
            "last_check": "2026-12-08T06:56:37Z",
-           "last_poll": "2026-12-08T08:56:09Z", "offset": 105},
+           "last_poll": "2026-12-08T08:56:09Z",
+           "last_check_attempt": "2026-12-08T06:56:00Z",
+           "offset": 105},
           open(_t, "w", encoding="utf-8"))
 _r = _sp.run([sys.executable, _merge, _o, _t, _m],
              capture_output=True, text=True)
@@ -1012,6 +1120,7 @@ check("T15e1 merge-state keeps newest field from either side",
       _r.returncode == 0
       and _merged["last_check"] == "2026-12-08T08:56:42Z"
       and _merged["last_poll"] == "2026-12-08T08:56:09Z"
+      and _merged["last_check_attempt"] == "2026-12-08T08:56:00Z"
       and _merged["offset"] == 105
       and _merged["allowed_chat_ids"] == [111, 222]
       and _merged["pending"] == {"111": {"kind": "add"}},
@@ -1023,7 +1132,19 @@ check("T15e2 merge-state is symmetric (poll-vs-check either way)",
       _r2.returncode == 0
       and _merged2["last_check"] == "2026-12-08T08:56:42Z"
       and _merged2["last_poll"] == "2026-12-08T08:56:09Z"
+      and _merged2["last_check_attempt"] == "2026-12-08T08:56:00Z"
       and _merged2["offset"] == 105, str(_merged2))
+# T15e3: offset ناقص من طرف — قيمة الطرف التاني بتفضل (مش 0 ومش None).
+import importlib.util as _ilu
+_spec = _ilu.spec_from_file_location("merge_state_mod", _merge)
+_merge_mod = _ilu.module_from_spec(_spec)
+_spec.loader.exec_module(_merge_mod)
+_m3 = _merge_mod.merge({"last_check": "2026-12-08T08:00:00Z"},
+                       {"last_check": "2026-12-08T07:00:00Z",
+                        "offset": 42})
+check("T15e3 merge-state keeps theirs offset when ours has none",
+      _m3.get("offset") == 42
+      and _m3.get("last_check") == "2026-12-08T08:00:00Z", str(_m3))
 
 # T15f: إصلاح seen.json بتاع 8 ديسمبر — العنصران متسجّلان، والجديد لسه جديد
 _live_seen = {f"https://www.comss.ru/page.php?id={i}" for i in (
@@ -1050,17 +1171,36 @@ check("T15f repair dedup: both 8-Dec items seen, a new id still new",
       and not (botmod.item_keys(_new) & _repaired_exp)
       and len(_repaired) == 22, f"repaired={len(_repaired)}")
 
-# T15g: الووركفلوهات — مجموعة concurrency واحدة + push-state.sh
+# T15g (محدَّث — السلوك اتغيّر عمداً): كل ووركفلو ليه مجموعة
+# concurrency الخاصة بيه، cancel-in-progress false، وكل خطوة
+# Commit فيها `if: always()` وبتستخدم push-state.sh، مع timeouts
+# المعلنة. (النسخة القديمة كانت بتفترض مجموعة واحدة مشتركة —
+# ده كان سبب إلغاء فحص إعادة الإرسال 48028727889.)
 import yaml as _yaml
 _wf = {}
 for _name in ("bot-poll.yml", "check-feeds.yml", "weekly-maintenance.yml"):
     _p = os.path.join(SRC, ".github", "workflows", _name)
     _raw = open(_p, encoding="utf-8").read()
     _wf[_name] = (_yaml.safe_load(_raw), _raw)
-check("T15g1 all workflows share one concurrency group, never cancelled",
-      all(d.get("concurrency", {}).get("group") == "site-to-rss-state"
-          and d.get("concurrency", {}).get("cancel-in-progress") is False
-          for d, _ in _wf.values()))
+
+
+def _job_steps(wf_data, job):
+    return wf_data.get("jobs", {}).get(job, {}).get("steps", [])
+
+
+def _commit_step(wf_data, job):
+    for s in _job_steps(wf_data, job):
+        if s.get("name") == "Commit changes":
+            return s
+    return {}
+
+
+check("T15g1 workflows have SEPARATE concurrency groups, never cancelled",
+      {_wf[n][0].get("concurrency", {}).get("group") for n in _wf}
+      == {"bot-poll", "check-feeds", "weekly-maintenance"}
+      and all(d.get("concurrency", {}).get("cancel-in-progress") is False
+              for d, _ in _wf.values()),
+      str({n: d.get("concurrency") for n, (d, _) in _wf.items()}))
 _cf = _wf["check-feeds.yml"][0]
 _on = _cf.get(True, _cf.get("on", {}))
 _crons = [s.get("cron") for s in _on.get("schedule", [])]
@@ -1070,12 +1210,932 @@ check("T15g2 check-feeds has 06:00 + 08:30 + 18:00 UTC crons",
 _bp_raw = _wf["bot-poll.yml"][1]
 check("T15g3 bot-poll dispatches the 08:30 window with marker -08",
       "08:3[0-9]|08:4[0-4])" in _bp_raw and ")-08\"" in _bp_raw)
-check("T15g4 every commit step uses push-state.sh, no silent skip left",
-      all("push-state.sh" in raw for _, raw in _wf.values())
+check("T15g4 every Commit step: if always() + push-state.sh, no skip",
+      all(_commit_step(d, j).get("if") == "always()"
+          and "push-state.sh" in _commit_step(d, j).get("run", "")
+          for (d, _), j in zip(_wf.values(),
+                               ("poll", "check", "maintenance")))
       and all("skipping push" not in raw for _, raw in _wf.values()))
+check("T15g5 workflow timeouts: poll 10 / check 15 / maintenance 10",
+      _wf["bot-poll.yml"][0]["jobs"]["poll"].get("timeout-minutes") == 10
+      and _wf["check-feeds.yml"][0]["jobs"]["check"].get(
+          "timeout-minutes") == 15
+      and _wf["weekly-maintenance.yml"][0]["jobs"]["maintenance"].get(
+          "timeout-minutes") == 10)
+_readme = open(os.path.join(SRC, "README.md"), encoding="utf-8").read()
+check("T15g6 README documents 3 checks (06:00/08:30/18:00 UTC)",
+      "06:00" in _readme and "08:30" in _readme and "18:00" in _readme
+      and "3 مرات" in _readme)
+
+# ------------------------------------------------------------------ T16
+# Regression tests for the fix round. Each test sets up its own
+# pristine TMP state first (helpers below) so it never depends on
+# what earlier tests left in sources.json / seen.json / bot-state.json.
+def _write_json(name, data):
+    with open(os.path.join(TMP, name), "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2, sort_keys=True)
+
+
+def _reset_state(sources=None, seen=None, state=None):
+    if sources is not None:
+        _write_json("sources.json", sources)
+    _write_json("seen.json", seen if seen is not None
+                else {"guids": [], "last_check": None})
+    _write_json("bot-state.json", state if state is not None
+                else {"offset": 0, "allowed_chat_ids": [],
+                      "last_check": None, "last_poll": None})
+
+
+botmod.PACE_SECONDS = 0  # check_and_post pacing off inside the tests
+
+# (a) rebase conflict in bot-state.json — run-specific pending wins
+_a_o = os.path.join(TMP, "a-ours.json")
+_a_t = os.path.join(TMP, "a-theirs.json")
+_a_m = os.path.join(TMP, "a-out.json")
+json.dump({"allowed_chat_ids": [111],
+           "last_check": "2026-12-08T08:56:42Z",
+           "last_poll": "2026-12-08T08:50:00Z",
+           "last_check_attempt": "2026-12-08T08:56:00Z",
+           "offset": 100,
+           "pending": {"111": {"kind": "add",
+                               "at": "2026-12-08T10:00:00Z"}}},
+          open(_a_o, "w", encoding="utf-8"))
+json.dump({"allowed_chat_ids": [111, 222],
+           "last_check": "2026-12-08T06:56:37Z",
+           "last_poll": "2026-12-08T08:56:09Z",
+           "last_check_attempt": "2026-12-08T06:56:00Z",
+           "offset": 105,
+           "pending": {"111": {"kind": "check",
+                               "at": "2026-12-08T09:00:00Z"}}},
+          open(_a_t, "w", encoding="utf-8"))
+_r_a = _sp.run([sys.executable, _merge, _a_o, _a_t, _a_m],
+               capture_output=True, text=True)
+_m_a = json.load(open(_a_m, encoding="utf-8"))
+check("T16a rebase bot-state: run-specific pending (newest at) wins",
+      _r_a.returncode == 0
+      and _m_a.get("pending", {}).get("111", {}).get("kind") == "add"
+      and _m_a["last_check"] == "2026-12-08T08:56:42Z"
+      and _m_a["last_poll"] == "2026-12-08T08:56:09Z"
+      and _m_a["last_check_attempt"] == "2026-12-08T08:56:00Z"
+      and _m_a["offset"] == 105
+      and _m_a["allowed_chat_ids"] == [111, 222]
+      and not os.path.exists(_a_m + ".tmp"), str(_m_a))
+
+# (b) rebase conflict in seen.json — both GUID sets survive
+_merge_seen = os.path.join(SRC, ".github", "scripts", "merge-seen.py")
+_b_o = os.path.join(TMP, "b-ours.json")
+_b_t = os.path.join(TMP, "b-theirs.json")
+_b_m = os.path.join(TMP, "b-out.json")
+json.dump({"guids": ["a", "b"],
+           "seen_at": {"a": "2026-12-08T08:00:00Z",
+                       "b": "2026-12-08T09:00:00Z"},
+           "deliveries": {"d1": {"111": "sent"}},
+           "last_check": "2026-12-08T08:00:00Z"},
+          open(_b_o, "w", encoding="utf-8"))
+json.dump({"guids": ["b", "c"],
+           "seen_at": {"b": "2026-12-08T07:00:00Z"},
+           "deliveries": {"d1": {"222": "sent"}, "d2": {"111": "sent"}},
+           "last_check": "2026-12-08T09:00:00Z"},
+          open(_b_t, "w", encoding="utf-8"))
+_r_b = _sp.run([sys.executable, _merge_seen, _b_o, _b_t, _b_m],
+               capture_output=True, text=True)
+_m_b = json.load(open(_b_m, encoding="utf-8"))
+check("T16b rebase seen: both GUID sets survive + seen_at max + "
+      "deliveries union",
+      _r_b.returncode == 0
+      and _m_b["guids"] == ["a", "b", "c"]
+      and _m_b["seen_at"]["b"] == "2026-12-08T09:00:00Z"
+      and _m_b["seen_at"]["c"] == "1970-01-01T00:00:00Z"
+      and _m_b["deliveries"]["d1"] == {"111": "sent", "222": "sent"}
+      and _m_b["deliveries"]["d2"] == {"111": "sent"}
+      and _m_b["last_check"] == "2026-12-08T09:00:00Z"
+      and not os.path.exists(_b_m + ".tmp"), str(_m_b))
+
+# (c) conflict in an unrelated JSON state file — no silent loss:
+# bot-state/seen get merged, everything else keeps UPSTREAM (:2:)
+# with a loud warning per file; the loop reads lines, not words.
+_push = open(os.path.join(SRC, ".github", "scripts", "push-state.sh"),
+             encoding="utf-8").read()
+check("T16c unrelated-file conflict: upstream kept + loud warning",
+      "git show :3:bot-state.json" in _push
+      and "git show :2:bot-state.json" in _push
+      and "git show :3:seen.json" in _push
+      and "git show :2:seen.json" in _push
+      and "merge-seen.py" in _push
+      and "git checkout --ours" in _push
+      and "::warning::push-state:" in _push
+      and "keeping upstream version" in _push
+      and "while IFS= read -r f" in _push, _push[:200])
+
+# (d) poll handler raises -> dead-letter, offset advances, next update
+# still handled; main() --poll exits 1 when any update failed.
+_reset_state(state={"offset": 0, "allowed_chat_ids": [111],
+                    "last_check": None, "last_poll": None})
+api_d = FakeAPI()
+api_d.updates = [
+    {"update_id": 9201, "message": {"chat": {"id": 111}, "text": "/menu"}},
+    {"update_id": 9202, "message": {"chat": {"id": 111}, "text": "/boom"}},
+    {"update_id": 9203, "message": {"chat": {"id": 111}, "text": "/list"}},
+]
+api_d.get_updates = lambda offset: api_d.updates
+b_d = botmod.Bot(api_d, env={})
+_orig_hm_d = b_d.handle_message
+
+
+def _boom_d(chat_id, text):
+    if text == "/boom":
+        raise RuntimeError("boom in handler")
+    return _orig_hm_d(chat_id, text)
+
+
+b_d.handle_message = _boom_d
+n_d = b_d.poll()
+b_d.handle_message = _orig_hm_d
+_disk_d = json.load(open(os.path.join(TMP, "bot-state.json"),
+                         encoding="utf-8"))
+check("T16d1 poll raises: failed_updates recorded, offset advances, "
+      "next update handled",
+      n_d == 3 and b_d.poll_failures == 1 and b_d.state["offset"] == 9204
+      and _disk_d.get("offset") == 9204
+      and any(e.get("update_id") == 9202
+              for e in _disk_d.get("failed_updates", []))
+      and any("المصادر" in s[2] for s in api_d.sent if s[0] == "message"),
+      f"n={n_d} failures={b_d.poll_failures} "
+      f"failed={_disk_d.get('failed_updates')}")
+_reset_state(state={"offset": 0, "allowed_chat_ids": [111],
+                    "last_check": None, "last_poll": None})
+api_d2 = FakeAPI()
+api_d2.updates = [
+    {"update_id": 9211, "message": {"chat": {"id": 111}, "text": "/boom"}},
+]
+api_d2.get_updates = lambda offset: api_d2.updates
+_orig_botapi = botmod.BotAPI
+_orig_hm_cls = botmod.Bot.handle_message
+_orig_argv = sys.argv
+_had_token = "TELEGRAM_BOT_TOKEN" in os.environ
+_orig_token = os.environ.get("TELEGRAM_BOT_TOKEN")
+
+
+def _boom_cls(self, chat_id, text):
+    if text == "/boom":
+        raise RuntimeError("boom in handler")
+    return _orig_hm_cls(self, chat_id, text)
+
+
+botmod.BotAPI = lambda token: api_d2
+botmod.Bot.handle_message = _boom_cls
+os.environ["TELEGRAM_BOT_TOKEN"] = "test-token"
+sys.argv = ["bot.py", "--poll"]
+try:
+    botmod.main()
+    _code_d2 = "no-exit"
+except SystemExit as _e_d2:
+    _code_d2 = _e_d2.code
+finally:
+    botmod.BotAPI = _orig_botapi
+    botmod.Bot.handle_message = _orig_hm_cls
+    sys.argv = _orig_argv
+    if _had_token:
+        os.environ["TELEGRAM_BOT_TOKEN"] = _orig_token
+    else:
+        os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+_disk_d2 = json.load(open(os.path.join(TMP, "bot-state.json"),
+                          encoding="utf-8"))
+check("T16d2 main() --poll exits 1 when an update failed",
+      _code_d2 == 1
+      and any(e.get("update_id") == 9211
+              for e in _disk_d2.get("failed_updates", [])),
+      f"code={_code_d2} failed={_disk_d2.get('failed_updates')}")
+
+# (e) process dies after one posted item -> the persisted item is NOT
+# reposted on the next run (only the unposted one goes out).
+_E_SRC = {"e-src": {"adapter": "generic",
+                    "list_url": "https://example.com/",
+                    "base": "https://example.com/",
+                    "channel_title": "E", "channel_link": "https://example.com/",
+                    "channel_desc": "E", "language": "en",
+                    "template": "default"}}
+_e_items = [
+    {"title": "Item One", "link": "https://example.com/item-one",
+     "guid": "item-1", "date": "2026-12-07", "views": "",
+     "short_desc": "one", "desc": "one", "image": ""},
+    {"title": "Item Two", "link": "https://example.com/item-two",
+     "guid": "item-2", "date": "2026-12-07", "views": "",
+     "short_desc": "two", "desc": "two", "image": ""},
+]
+
+
+class _CrashOnItemAPI(FakeAPI):
+    def __init__(self, crash_substr):
+        super().__init__()
+        self.crash_substr = crash_substr
+
+    def send_message(self, chat_id, text, reply_markup=None):
+        if self.crash_substr in text:
+            raise RuntimeError("simulated crash posting item 2")
+        return super().send_message(chat_id, text, reply_markup)
+
+
+_reset_state(sources=_E_SRC)
+_orig_build_e = gf.build_feed
+
+
+def _build_e(key, out_path, sources=None):
+    return [dict(it) for it in _e_items] if key == "e-src" else []
+
+
+gf.build_feed = _build_e
+try:
+    api_e1 = _CrashOnItemAPI("Item Two")
+    b_e1 = botmod.Bot(api_e1, env={"TELEGRAM_CHAT_ID": "111"})
+    posted_e1 = b_e1.check_and_post()
+    _seen_e1 = json.load(open(os.path.join(TMP, "seen.json"),
+                              encoding="utf-8"))
+    _canon_e1 = {botmod.canonical_link(g)
+                 for g in _seen_e1.get("guids", [])}
+    api_e2 = FakeAPI()
+    b_e2 = botmod.Bot(api_e2, env={"TELEGRAM_CHAT_ID": "111"})
+    posted_e2 = b_e2.check_and_post()
+    _texts_e2 = [s[2] for s in api_e2.sent if s[0] == "message"]
+finally:
+    gf.build_feed = _orig_build_e
+check("T16e crash after item 1: item 1 persisted + not reposted, "
+      "item 2 posts on next run",
+      posted_e1 == 1 and posted_e2 == 1
+      and "https://example.com/item-one" in _canon_e1
+      and "https://example.com/item-two" not in _canon_e1
+      and len(_texts_e2) == 1 and "Item Two" in _texts_e2[0]
+      and not any("Item One" in t for t in _texts_e2),
+      f"posted1={posted_e1} posted2={posted_e2} sent2={_texts_e2}")
+
+# (f) first target succeeds, second fails -> first target gets NO
+# duplicate on the next run; only the failed target is retried.
+_F_SRC = {"f-src": {"adapter": "generic",
+                    "list_url": "https://example.com/",
+                    "base": "https://example.com/",
+                    "channel_title": "F", "channel_link": "https://example.com/",
+                    "channel_desc": "F", "language": "en",
+                    "template": "default"}}
+_f_item = {"title": "Only Item", "link": "https://example.com/only-one",
+           "guid": "only-1", "date": "2026-12-07", "views": "",
+           "short_desc": "only", "desc": "only", "image": ""}
+
+
+class _ChatFailAPI(FakeAPI):
+    def __init__(self, fail_chat):
+        super().__init__()
+        self.fail_chat = fail_chat
+
+    def send_message(self, chat_id, text, reply_markup=None):
+        if chat_id == self.fail_chat:
+            raise RuntimeError("target 222 unreachable")
+        return super().send_message(chat_id, text, reply_markup)
+
+
+_reset_state(sources=_F_SRC)
+_orig_build_f = gf.build_feed
+
+
+def _build_f(key, out_path, sources=None):
+    return [dict(_f_item)] if key == "f-src" else []
+
+
+gf.build_feed = _build_f
+try:
+    api_f1 = _ChatFailAPI(222)
+    b_f1 = botmod.Bot(api_f1, env={"TELEGRAM_CHAT_ID": "111",
+                                   "ALLOWED_CHAT_IDS": "111,222"})
+    posted_f1 = b_f1.check_and_post()
+    _seen_f1 = json.load(open(os.path.join(TMP, "seen.json"),
+                              encoding="utf-8"))
+    _canon_f1 = {botmod.canonical_link(g)
+                 for g in _seen_f1.get("guids", [])}
+    api_f2 = FakeAPI()
+    b_f2 = botmod.Bot(api_f2, env={"TELEGRAM_CHAT_ID": "111",
+                                   "ALLOWED_CHAT_IDS": "111,222"})
+    posted_f2 = b_f2.check_and_post()
+    _sent_f2 = [(s[1], s[2]) for s in api_f2.sent if s[0] == "message"]
+    _seen_f2 = json.load(open(os.path.join(TMP, "seen.json"),
+                              encoding="utf-8"))
+finally:
+    gf.build_feed = _orig_build_f
+check("T16f first target ok, second fails: no duplicate to first, "
+      "retry only to second",
+      posted_f1 == 0 and posted_f2 == 1
+      and len([s for s in api_f1.sent if s[0] == "message"]) == 1
+      and _seen_f1.get("deliveries", {}).get(
+          "https://example.com/only-one") == {"111": "sent"}
+      and "https://example.com/only-one" not in _canon_f1
+      and _sent_f2 == [(222, api_f2.sent[0][2])]
+      and "https://example.com/only-one" in
+      {botmod.canonical_link(g) for g in _seen_f2.get("guids", [])}
+      and "https://example.com/only-one" not in
+      _seen_f2.get("deliveries", {}),
+      f"posted1={posted_f1} posted2={posted_f2} sent2={_sent_f2}")
+
+# (g) add another section on the same host -> the section-specific
+# adapter is selected (comss list.php?c=soft -> adapter comss) and
+# the REQUESTED list_url is preserved (not the club URL).
+COMSS_SRC = {"adapter": "comss", "base": "https://www.comss.ru/",
+             "channel_title": "COMSS", "channel_link": "https://www.comss.ru/list.php?c=club",
+             "channel_desc": "COMSS", "language": "ru",
+             "list_url": "https://www.comss.ru/list.php?c=club",
+             "name": "COMSS", "template": "default"}
+_reset_state(sources={"comss-club": COMSS_SRC})
+_dec_bytes = open(os.path.join(TMP, "comss-club-dec.html"), "rb").read()
+_prev_fetch_g = gf.fetch
+
+
+def _fetch_g(url, timeout=30):
+    if "list.php" in url:
+        return _dec_bytes
+    return b"<html><head></head><body></body></html>"
+
+
+gf.fetch = _fetch_g
+_orig_pbf_g = botmod.photo_bytes_for
+botmod.photo_bytes_for = lambda url, max_side=1280: None
+try:
+    api_g = FakeAPI()
+    b_g = botmod.Bot(api_g, env={})
+    b_g.handle_message(111, "/start")
+    _g_items, _g_how, _g_feed, _g_ad = b_g.check_url(
+        "https://www.comss.ru/list.php?c=soft")
+    b_g.handle_message(
+        111, "/add https://www.comss.ru/list.php?c=soft Soft Section")
+    _srcs_g = json.load(open(os.path.join(TMP, "sources.json"),
+                             encoding="utf-8"))
+finally:
+    gf.fetch = _prev_fetch_g
+    botmod.photo_bytes_for = _orig_pbf_g
+check("T16g same-host section: comss adapter + requested list_url kept",
+      len(_g_items) == 15 and _g_how == "custom-adapter"
+      and _g_ad == "comss"
+      and _g_feed == "https://www.comss.ru/list.php?c=soft"
+      and _srcs_g.get("soft-section", {}).get("adapter") == "comss"
+      and _srcs_g.get("soft-section", {}).get("list_url") ==
+      "https://www.comss.ru/list.php?c=soft",
+      f"how={_g_how} adapter={_g_ad} src={_srcs_g.get('soft-section')}")
+
+# (h) custom-adapter /add -> the registered adapter stays custom
+# (giveaway homepage keeps adapter "giveaway", requested list_url).
+GW_SRC = {"adapter": "giveaway",
+          "list_url": "https://www.giveawayoftheday.com/",
+          "base": "https://www.giveawayoftheday.com/",
+          "channel_title": "G",
+          "channel_link": "https://www.giveawayoftheday.com/",
+          "channel_desc": "G", "language": "en", "template": "default"}
+_reset_state(sources={"giveaway-day": GW_SRC})
+_prev_fetch_h = gf.fetch
+
+
+def _fetch_h(url, timeout=30):
+    if "giveawayoftheday.com" in url:
+        return GIVEAWAY_HTML.encode("utf-8")
+    return _prev_fetch_h(url, timeout)
+
+
+gf.fetch = _fetch_h
+_orig_pbf_h = botmod.photo_bytes_for
+botmod.photo_bytes_for = lambda url, max_side=1280: None
+try:
+    api_h = FakeAPI()
+    b_h = botmod.Bot(api_h, env={})
+    b_h.handle_message(111, "/start")
+    _h_items, _h_how, _h_feed, _h_ad = b_h.check_url(
+        "https://www.giveawayoftheday.com/")
+    b_h.handle_message(
+        111, "/add https://www.giveawayoftheday.com/ Giveaway Test")
+    _srcs_h = json.load(open(os.path.join(TMP, "sources.json"),
+                             encoding="utf-8"))
+finally:
+    gf.fetch = _prev_fetch_h
+    botmod.photo_bytes_for = _orig_pbf_h
+check("T16h custom-adapter /add stays custom (giveaway)",
+      len(_h_items) == 1 and _h_how == "custom-adapter"
+      and _h_ad == "giveaway"
+      and _h_feed == "https://www.giveawayoftheday.com/"
+      and _srcs_h.get("giveaway-test", {}).get("adapter") == "giveaway"
+      and _srcs_h.get("giveaway-test", {}).get("list_url") ==
+      "https://www.giveawayoftheday.com/",
+      f"how={_h_how} adapter={_h_ad} src={_srcs_h.get('giveaway-test')}")
+
+# (i) trial delivery fails -> source stays registered AND existing
+# items are seeded (seeding happens BEFORE the trial now).
+class _TrialFailAPI(FakeAPI):
+    def send_photo(self, chat_id, photo_url, caption):
+        raise RuntimeError("photo route down")
+
+    def send_photo_file(self, chat_id, photo_bytes, caption):
+        raise RuntimeError("photo upload down")
+
+    def send_message(self, chat_id, text, reply_markup=None):
+        if text.startswith("تجربة فورية"):
+            raise RuntimeError("trial text down")
+        return super().send_message(chat_id, text, reply_markup)
+
+
+_reset_state(sources={})
+_orig_pbf_i = botmod.photo_bytes_for
+botmod.photo_bytes_for = lambda url, max_side=1280: None
+try:
+    api_i = _TrialFailAPI()
+    b_i = botmod.Bot(api_i, env={})
+    b_i.handle_message(111, "/start")
+    b_i.handle_message(111, "/add https://news.example.com/ Trial Fail")
+    _srcs_i = json.load(open(os.path.join(TMP, "sources.json"),
+                             encoding="utf-8"))
+    _seen_i = json.load(open(os.path.join(TMP, "seen.json"),
+                             encoding="utf-8"))["guids"]
+    _msgs_i = [s[2] for s in api_i.sent if s[0] == "message"]
+finally:
+    botmod.photo_bytes_for = _orig_pbf_i
+check("T16i trial failure: source stays registered + items seeded",
+      "trial-fail" in _srcs_i
+      and _srcs_i["trial-fail"]["adapter"] == "generic"
+      and all(f"https://news.example.com/p{n}" in _seen_i
+              for n in (1, 2, 3))
+      and any("تعذّر إرسال رسالة التجربة" in m for m in _msgs_i),
+      f"src={'trial-fail' in _srcs_i} seen={len(_seen_i)} "
+      f"last={_msgs_i[-1][:60] if _msgs_i else '-'}")
+
+# (j) >200 GUIDs end to end via maintenance.main(): the 200 NEWEST
+# by seen_at survive, including the alphabetically-early newest one.
+_reset_state(sources={})
+_v2j = {"guids": list(_guids_251), "seen_at": dict(_seen_at_251),
+        "deliveries": {"g-000": {"111": "sent"},
+                       "aaa-first": {"111": "sent"}},
+        "last_check": "2026-12-08T00:00:00Z"}
+_write_json("seen.json", _v2j)
+maint.main()
+_after_j = json.load(open(os.path.join(TMP, "seen.json"),
+                          encoding="utf-8"))
+check("T16j maintenance.main prunes >200 to 200 newest by seen_at",
+      len(_after_j["guids"]) == 200
+      and "aaa-first" in _after_j["guids"]
+      and "g-000" not in _after_j["guids"]
+      and "g-050" not in _after_j["guids"]
+      and "g-051" in _after_j["guids"]
+      and set(_after_j["seen_at"]) == set(_after_j["guids"])
+      and _after_j["deliveries"] == {"aaa-first": {"111": "sent"}}
+      and not os.path.exists(os.path.join(TMP, "seen.json.tmp")),
+      f"kept={len(_after_j['guids'])}")
+
+# (k) empty feed vs fetch failure, at the build_feed level.
+_K_SRCS = {"k-src": {"adapter": "generic",
+                     "list_url": "https://k.example.com/",
+                     "base": "https://k.example.com/",
+                     "channel_title": "K",
+                     "channel_link": "https://k.example.com/",
+                     "channel_desc": "K", "language": "en",
+                     "template": "default"}}
+_k_out = os.path.join(TMP, "k-src.xml")
+open(_k_out, "w", encoding="utf-8").write("OLD-CONTENT")
+from urllib.error import URLError as _URLError  # noqa: E402
+_prev_fetch_k = gf.fetch
+gf.fetch = lambda url, timeout=30: (_ for _ in ()).throw(
+    _URLError("boom"))
+try:
+    gf.build_feed("k-src", _k_out, _K_SRCS)
+    _k_raised = None
+except gf.FeedFetchError:
+    _k_raised = "FeedFetchError"
+except Exception as _e_k:
+    _k_raised = type(_e_k).__name__
+finally:
+    gf.fetch = _prev_fetch_k
+check("T16k1 build_feed raises FeedFetchError on fetch failure, "
+      "old XML kept",
+      _k_raised == "FeedFetchError"
+      and open(_k_out, encoding="utf-8").read() == "OLD-CONTENT",
+      f"raised={_k_raised}")
+gf.fetch = lambda url, timeout=30: (
+    b"<html><body><p>nothing here</p></body></html>")
+try:
+    _k_empty = gf.build_feed("k-src", _k_out, _K_SRCS)
+finally:
+    gf.fetch = _prev_fetch_k
+check("T16k2 genuine empty feed returns [] and keeps old XML",
+      _k_empty == []
+      and open(_k_out, encoding="utf-8").read() == "OLD-CONTENT",
+      f"returned={_k_empty}")
+
+# (l) Telegram 429 -> retry honours retry_after; ok:false is an error.
+from urllib.error import HTTPError as _HTTPError  # noqa: E402
+
+
+def _make_fake_time(log):
+    class _FT:
+        @staticmethod
+        def sleep(s):
+            log.append(s)
+    return _FT()
+
+
+class _Resp429:
+    def __init__(self, data):
+        self._data = data
+
+    def read(self):
+        return self._data
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+_calls_429 = {"n": 0}
+_sleeps_429 = []
+
+
+def _urlopen_429(req, timeout=30):
+    _calls_429["n"] += 1
+    if _calls_429["n"] == 1:
+        body = json.dumps(
+            {"ok": False, "error_code": 429,
+             "description": "Too Many Requests",
+             "parameters": {"retry_after": 2}}).encode("utf-8")
+        raise _HTTPError("https://api.telegram.org/botx/sendMessage",
+                         429, "Too Many Requests", {}, _io.BytesIO(body))
+    return _Resp429(b'{"ok": true, "result": {"message_id": 1}}')
+
+
+_real_time_l = botmod.time
+_orig_urlopen_l = botmod.urlopen
+botmod.urlopen = _urlopen_429
+botmod.time = _make_fake_time(_sleeps_429)
+try:
+    _res_429 = botmod.BotAPI("dummy").call(
+        "sendMessage", {"chat_id": 1, "text": "hi"})
+finally:
+    botmod.urlopen = _orig_urlopen_l
+    botmod.time = _real_time_l
+check("T16l1 Telegram 429 retries honouring retry_after",
+      _calls_429["n"] == 2 and _sleeps_429 == [3]
+      and _res_429.get("ok") is True,
+      f"calls={_calls_429['n']} sleeps={_sleeps_429}")
+botmod.urlopen = lambda req, timeout=30: _Resp429(
+    b'{"ok": false, "error_code": 403, '
+    b'"description": "Forbidden: bot was blocked"}')
+try:
+    botmod.BotAPI("dummy").call("sendMessage", {"chat_id": 1, "text": "hi"})
+    _l2 = "no-raise"
+except RuntimeError as _e_l2:
+    _l2 = str(_e_l2)
+finally:
+    botmod.urlopen = _orig_urlopen_l
+check("T16l2 HTTP 200 ok:false raises (never treated as delivered)",
+      "bot was blocked" in _l2, _l2[:80])
+_calls_4293 = {"n": 0}
+_sleeps_4293 = []
+
+
+def _urlopen_4293(req, timeout=30):
+    _calls_4293["n"] += 1
+    body = json.dumps(
+        {"ok": False, "error_code": 429,
+         "description": "Too Many Requests",
+         "parameters": {"retry_after": 1}}).encode("utf-8")
+    raise _HTTPError("https://api.telegram.org/botx/sendMessage",
+                     429, "Too Many Requests", {}, _io.BytesIO(body))
+
+
+botmod.urlopen = _urlopen_4293
+botmod.time = _make_fake_time(_sleeps_4293)
+try:
+    botmod.BotAPI("dummy").call("sendMessage", {"chat_id": 1, "text": "hi"})
+    _l3 = "no-raise"
+except RuntimeError as _e_l3:
+    _l3 = str(_e_l3)
+finally:
+    botmod.urlopen = _orig_urlopen_l
+    botmod.time = _real_time_l
+check("T16l3 429 on all 3 attempts raises after 2 backoffs",
+      _calls_4293["n"] == 3 and _sleeps_4293 == [2, 2]
+      and "HTTP 429" in _l3,
+      f"calls={_calls_4293['n']} sleeps={_sleeps_4293}")
+
+# (m) photo upload fails -> "text_fallback"; imageless -> "text".
+class _FailPhotoAPI(FakeAPI):
+    def send_photo(self, chat_id, photo_url, caption):
+        raise RuntimeError("sendPhoto down")
+
+    def send_photo_file(self, chat_id, photo_bytes, caption):
+        raise RuntimeError("upload down")
+
+
+api_m1 = FakeAPI()
+check("T16m1 imageless item -> 'text' (normal path)",
+      botmod.send_with_photo(api_m1, 111, "", "hello") == "text"
+      and api_m1.sent == [("message", 111, "hello")])
+_orig_pbf_m = botmod.photo_bytes_for
+botmod.photo_bytes_for = lambda url, max_side=1280: None
+api_m2 = FakeAPI()
+_st_m2 = botmod.send_with_photo(api_m2, 111, "https://example.com/i.jpg",
+                                "cap")
+botmod.photo_bytes_for = lambda url, max_side=1280: b"\xff\xd8\xffFAKEJPEG"
+api_m3 = _FailPhotoAPI()
+try:
+    _st_m3 = botmod.send_with_photo(api_m3, 111,
+                                    "https://example.com/i.jpg", "cap3")
+finally:
+    botmod.photo_bytes_for = _orig_pbf_m
+check("T16m2 photo_bytes None + URL send works -> 'url_photo'",
+      _st_m2 == "url_photo" and api_m2.sent[0][0] == "photo")
+check("T16m3 both photo routes fail -> 'text_fallback' with text sent",
+      _st_m3 == "text_fallback" and ("message", 111, "cap3") in api_m3.sent,
+      f"status={_st_m3} sent={api_m3.sent}")
+
+# (n) maximum-length trial message -> final text within the Telegram cap.
+_orig_pbf_n = botmod.photo_bytes_for
+botmod.photo_bytes_for = lambda url, max_side=1280: None
+try:
+    api_n = FakeAPI()
+    b_n = botmod.Bot(api_n, env={})
+    _long = {"title": "Long", "link": "https://news.example.com/p1",
+             "date": "2026-12-07", "views": "",
+             "desc": "y" * 5000, "short_desc": "y" * 5000,
+             "image": "https://nonexistent.invalid/i.jpg"}
+    b_n.send_trial(111, _long)
+    _cap_n = [s for s in api_n.sent if s[0] == "photo"]
+    _long2 = dict(_long)
+    _long2["image"] = ""
+    b_n.send_trial(111, _long2)
+    _msg_n = [s for s in api_n.sent if s[0] == "message"]
+finally:
+    botmod.photo_bytes_for = _orig_pbf_n
+check("T16n1 max-length trial with image stays within 1024 caption cap",
+      len(_cap_n) == 1 and len(_cap_n[0][3]) <= 1024
+      and _cap_n[0][3].startswith("تجربة فورية"),
+      f"len={len(_cap_n[0][3]) if _cap_n else 0}")
+check("T16n2 max-length trial without image stays within 4096 cap",
+      len(_msg_n) == 1 and len(_msg_n[0][2]) <= 4096
+      and _msg_n[0][2].startswith("تجربة فورية"),
+      f"len={len(_msg_n[0][2]) if _msg_n else 0}")
+
+# (o) merge-state: pending_cleared + failed_updates union cap.
+_o1 = _merge_mod.merge(
+    {"pending": {"111": {"kind": "add", "at": "2026-12-08T10:00:00Z"}},
+     "pending_cleared": {"111": "2026-12-08T10:30:00Z"}},
+    {"pending": {}, "pending_cleared": {}})
+check("T16o1 cancelled pending (older than pending_cleared) "
+      "does not resurrect",
+      "pending" not in _o1, str(_o1))
+_o2 = _merge_mod.merge(
+    {"pending": {"111": {"kind": "add", "at": "2026-12-08T10:00:00Z"}},
+     "pending_cleared": {"111": "2026-12-08T09:00:00Z"}},
+    {})
+check("T16o2 pending newer than pending_cleared survives",
+      _o2.get("pending", {}).get("111", {}).get("kind") == "add",
+      str(_o2))
+_f_ours = [{"update_id": i, "at": f"2026-12-08T08:{i:02d}:00Z",
+            "error": "e"} for i in range(1, 16)]
+_f_theirs = [{"update_id": i, "at": f"2026-12-08T08:{i:02d}:00Z",
+              "error": "e"} for i in range(11, 26)]
+_o3 = _merge_mod.merge({"failed_updates": _f_ours},
+                       {"failed_updates": _f_theirs})
+_ids_o3 = [e["update_id"] for e in _o3.get("failed_updates", [])]
+check("T16o3 failed_updates union capped at 20, newest first, no dups",
+      len(_ids_o3) == 20 and _ids_o3 == sorted(_ids_o3, reverse=True)
+      and _ids_o3[0] == 25 and _ids_o3[-1] == 6, str(_ids_o3))
+
+# (p) atomic save_json: no .tmp left behind, content intact.
+botmod.save_json("seen.json", {"guids": ["atomic-1"], "last_check": None})
+_leftovers = [f for f in os.listdir(TMP) if f.endswith(".tmp")]
+_content_p = json.load(open(os.path.join(TMP, "seen.json"),
+                            encoding="utf-8"))
+check("T16p atomic save_json: no .tmp left, content intact",
+      _leftovers == []
+      and _content_p == {"guids": ["atomic-1"], "last_check": None},
+      str(_leftovers))
+
+# (q) build_feed validates XML BEFORE writing; rfc822 failure skips
+# pubDate instead of failing the whole feed.
+_q_out = os.path.join(TMP, "q-src.xml")
+open(_q_out, "w", encoding="utf-8").write("OLD-CONTENT")
+_Q_SRCS = {"q-src": {"adapter": "generic",
+                     "list_url": "https://q.example.com/",
+                     "base": "https://q.example.com/",
+                     "channel_title": "Q",
+                     "channel_link": "https://q.example.com/",
+                     "channel_desc": "Q", "language": "en",
+                     "template": "default"}}
+_orig_fi_q = gf.fetch_items
+_orig_fs_q = gf.ET.fromstring
+
+
+def _fi_q(key, src):
+    return ([{"title": "Q item", "link": "https://q.example.com/1",
+              "date": "2026-12-07", "views": "", "short_desc": "d",
+              "desc": "d", "image": ""}], "generic-html")
+
+
+gf.fetch_items = _fi_q
+gf.ET.fromstring = lambda s: (_ for _ in ()).throw(
+    ET.ParseError("corrupt"))
+try:
+    gf.build_feed("q-src", _q_out, _Q_SRCS)
+    _q_raised = None
+except ET.ParseError:
+    _q_raised = "ParseError"
+finally:
+    gf.fetch_items = _orig_fi_q
+    gf.ET.fromstring = _orig_fs_q
+check("T16q1 build_feed validates before writing: corrupt XML never "
+      "lands on disk",
+      _q_raised == "ParseError"
+      and open(_q_out, encoding="utf-8").read() == "OLD-CONTENT",
+      f"raised={_q_raised}")
+
+
+def _fi_q2(key, src):
+    return ([{"title": "Bad Date", "link": "https://example.com/bad",
+              "date": "2026-13-40", "views": "", "short_desc": "d",
+              "desc": "d", "image": ""}], "generic-html")
+
+
+_prev_fetch_q2 = gf.fetch
+gf.fetch_items = _fi_q2
+gf.fetch = lambda url, timeout=30: (_ for _ in ()).throw(
+    _URLError("no net"))
+_q_out2 = os.path.join(TMP, "q2-src.xml")
+try:
+    _q_items2 = gf.build_feed("q-src", _q_out2, _Q_SRCS)
+finally:
+    gf.fetch_items = _orig_fi_q
+    gf.fetch = _prev_fetch_q2
+_q_xml2 = open(_q_out2, encoding="utf-8").read()
+check("T16q2 rfc822 failure skips pubDate, feed still valid",
+      _q_items2 is not None and len(_q_items2) == 1
+      and "<pubDate>" not in _q_xml2
+      and ET.fromstring(_q_xml2) is not None, _q_xml2[:120])
+
+# (r) normalize_date rejects impossible dates; rfc822 raises on them.
+check("T16r1 normalize_date rejects invalid dates, accepts valid ones",
+      gf.normalize_date("2026-99-99") == ""
+      and gf.normalize_date("99.99.2026") == ""
+      and gf.normalize_date("not a date") == ""
+      and gf.normalize_date("") == ""
+      and gf.normalize_date("December 7, 2026") == "2026-12-07"
+      and gf.normalize_date("2026-12-07T08:00:00Z") == "2026-12-07"
+      and gf.rfc822("2026-12-06") == "Sun, 06 Dec 2026 08:00:00 GMT")
+try:
+    gf.rfc822("2026-13-40")
+    _r_bad = False
+except ValueError:
+    _r_bad = True
+check("T16r2 rfc822 raises ValueError on an invalid date", _r_bad)
+
+# (s) poll-watchdog.yml structure.
+_wd_path = os.path.join(SRC, ".github", "workflows", "poll-watchdog.yml")
+_wd_raw = open(_wd_path, encoding="utf-8").read()
+_wd = _yaml.safe_load(_wd_raw)
+_wd_on = _wd.get(True, _wd.get("on", {}))
+_wd_crons = [s.get("cron") for s in _wd_on.get("schedule", [])]
+check("T16s1 watchdog: */10 schedule, 5-min timeout, no commit step",
+      _wd_crons == ["*/10 * * * *"]
+      and _wd["jobs"]["watchdog"].get("timeout-minutes") == 5
+      and "push-state.sh" not in _wd_raw, str(_wd_crons))
+check("T16s2 watchdog: 20-min staleness threshold + in-progress guard",
+      '"$AGE_MIN" -lt 20' in _wd_raw
+      and "in_progress" in _wd_raw and "queued" in _wd_raw
+      and "gh workflow run bot-poll.yml" in _wd_raw)
+
+# (t) /status counts UNIQUE seen items (canonicalised) and shows
+# last_check_attempt / failed_updates count when present.
+_reset_state(
+    seen={"guids": ["https://example.com/p/1",
+                    "https://example.com/p/1/",
+                    "https://example.com/p/2?utm_source=x",
+                    "https://example.com/p/2",
+                    "https://example.com/p/3"],
+          "last_check": "2026-12-08T06:00:00Z",
+          "last_check_attempt": "2026-12-08T08:30:00Z"},
+    state={"offset": 0, "allowed_chat_ids": [],
+           "last_check": "2026-12-08T06:00:00Z", "last_poll": None,
+           "last_check_attempt": "2026-12-08T08:30:00Z",
+           "failed_updates": [{"update_id": 1,
+                               "at": "2026-12-08T08:00:00Z",
+                               "error": "boom"}]})
+api_t = FakeAPI()
+b_t = botmod.Bot(api_t, env={})
+b_t.handle_message(111, "/start")
+b_t.handle_message(111, "/status")
+_st = [s for s in api_t.sent if s[0] == "message"][-1][2]
+check("T16t /status counts UNIQUE seen + shows last attempt + failures",
+      "بوستات مبعوتة قبل كده: 3" in _st
+      and "آخر محاولة فحص: 2026-12-08T08:30:00Z" in _st
+      and "تحديثات فاشلة مسجلة: 1" in _st, _st)
+
+# (u) check_url 4-tuples for the plain paths (rss-feed / generic-html).
+api_u = FakeAPI()
+b_u = botmod.Bot(api_u, env={})
+_u_items, _u_how, _u_feed, _u_ad = b_u.check_url(
+    "https://feed.example.com/feed.xml")
+check("T16u1 check_url rss-feed: 4-tuple (items, how, feed_url, None)",
+      _u_how == "rss-feed" and len(_u_items) == 2
+      and _u_feed == "https://feed.example.com/feed.xml"
+      and _u_ad is None, f"how={_u_how} feed={_u_feed} ad={_u_ad}")
+_u2_items, _u2_how, _u2_feed, _u2_ad = b_u.check_url(
+    "https://news.example.com/")
+check("T16u2 check_url generic: 4-tuple (items, generic-html, None, None)",
+      _u2_how == "generic-html" and len(_u2_items) == 3
+      and _u2_feed is None and _u2_ad is None,
+      f"how={_u2_how} n={len(_u2_items)}")
+
+# (v) empty feed vs fetch failure, at the check_and_post level:
+# failure -> check_failures + last_check NOT advanced + main() exit 1;
+# genuine empty -> success, last_check advances, main() exit 0.
+_V_SRC = {"v-src": {"adapter": "generic",
+                    "list_url": "https://v.example.com/",
+                    "base": "https://v.example.com/",
+                    "channel_title": "V",
+                    "channel_link": "https://v.example.com/",
+                    "channel_desc": "V", "language": "en",
+                    "template": "default"}}
+_reset_state(sources=_V_SRC,
+             seen={"guids": [], "last_check": "2026-12-01T00:00:00Z"},
+             state={"offset": 0, "allowed_chat_ids": [111],
+                    "last_check": "2026-12-01T00:00:00Z",
+                    "last_poll": None})
+_orig_build_v = gf.build_feed
+
+
+def _build_v_fail(key, out_path, sources=None):
+    raise gf.FeedFetchError(
+        "fetch failed for https://v.example.com/: boom")
+
+
+gf.build_feed = _build_v_fail
+try:
+    b_v = botmod.Bot(FakeAPI(), env={"TELEGRAM_CHAT_ID": "111"})
+    _posted_v = b_v.check_and_post()
+finally:
+    gf.build_feed = _orig_build_v
+_disk_v = json.load(open(os.path.join(TMP, "bot-state.json"),
+                         encoding="utf-8"))
+_seen_v = json.load(open(os.path.join(TMP, "seen.json"),
+                         encoding="utf-8"))
+check("T16v1 fetch failure: check_failures set, last_check NOT "
+      "advanced, attempt recorded",
+      _posted_v == 0 and b_v.check_failures == ["v-src"]
+      and _disk_v.get("last_check") == "2026-12-01T00:00:00Z"
+      and _disk_v.get("last_check_attempt") not in (
+          None, "2026-12-01T00:00:00Z")
+      and _seen_v.get("last_check") == "2026-12-01T00:00:00Z",
+      f"failures={b_v.check_failures} "
+      f"last_check={_disk_v.get('last_check')}")
+_orig_argv_v = sys.argv
+_had_tok_v = "TELEGRAM_BOT_TOKEN" in os.environ
+_orig_tok_v = os.environ.get("TELEGRAM_BOT_TOKEN")
+os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+gf.build_feed = _build_v_fail
+sys.argv = ["bot.py", "--check"]
+try:
+    botmod.main()
+    _code_v1 = "no-exit"
+except SystemExit as _e_v1:
+    _code_v1 = _e_v1.code
+finally:
+    gf.build_feed = _orig_build_v
+    sys.argv = _orig_argv_v
+    if _had_tok_v:
+        os.environ["TELEGRAM_BOT_TOKEN"] = _orig_tok_v
+check("T16v2 main() --check exits 1 when a source fails",
+      _code_v1 == 1, f"code={_code_v1}")
+_reset_state(sources=_V_SRC,
+             seen={"guids": [], "last_check": "2026-12-01T00:00:00Z"},
+             state={"offset": 0, "allowed_chat_ids": [111],
+                    "last_check": "2026-12-01T00:00:00Z",
+                    "last_poll": None})
+gf.build_feed = lambda key, out_path, sources=None: []
+os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+sys.argv = ["bot.py", "--check"]
+try:
+    botmod.main()
+    _code_v3 = "no-exit"
+except SystemExit as _e_v3:
+    _code_v3 = _e_v3.code
+finally:
+    gf.build_feed = _orig_build_v
+    sys.argv = _orig_argv_v
+    if _had_tok_v:
+        os.environ["TELEGRAM_BOT_TOKEN"] = _orig_tok_v
+_disk_v3 = json.load(open(os.path.join(TMP, "bot-state.json"),
+                          encoding="utf-8"))
+check("T16v3 genuine empty feed: main() exits 0, last_check advances",
+      _code_v3 == "no-exit"
+      and _disk_v3.get("last_check") not in (
+          None, "2026-12-01T00:00:00Z"),
+      f"code={_code_v3} last_check={_disk_v3.get('last_check')}")
+
+botmod.PACE_SECONDS = 1.0  # restore
 
 print()
 print(f"TOTAL: {len(PASS)} passed, {len(FAIL)} failed")
+print(f"PASS {len(PASS)} / FAIL {len(FAIL)}")
 if FAIL:
     print("FAILED:", ", ".join(FAIL))
     sys.exit(1)

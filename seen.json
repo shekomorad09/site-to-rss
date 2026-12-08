@@ -1,4 +1,5 @@
 {
+  "deliveries": {},
   "guids": [
     "https://www.comss.ru/page.php?id=10781",
     "https://www.comss.ru/page.php?id=12868",
@@ -24,5 +25,31 @@
     "https://www.giveawayoftheday.com/minitool-video-converter-6-1",
     "https://www.giveawayoftheday.com/minitool-video-converter-6-1/"
   ],
-  "last_check": "2026-12-08T09:27:56Z"
+  "last_check": "2026-12-08T10:30:47Z",
+  "last_check_attempt": "2026-12-08T10:30:47Z",
+  "seen_at": {
+    "https://www.comss.ru/page.php?id=10781": "2026-12-08T09:27:56Z",
+    "https://www.comss.ru/page.php?id=12868": "2026-12-08T09:27:56Z",
+    "https://www.comss.ru/page.php?id=13921": "2026-12-08T09:27:56Z",
+    "https://www.comss.ru/page.php?id=15503": "2026-12-08T09:27:56Z",
+    "https://www.comss.ru/page.php?id=15769": "2026-12-08T09:27:56Z",
+    "https://www.comss.ru/page.php?id=16158": "2026-12-08T09:27:56Z",
+    "https://www.comss.ru/page.php?id=16682": "2026-12-08T09:27:56Z",
+    "https://www.comss.ru/page.php?id=18193": "2026-12-08T09:27:56Z",
+    "https://www.comss.ru/page.php?id=18682": "2026-12-08T09:27:56Z",
+    "https://www.comss.ru/page.php?id=21885": "2026-12-08T09:27:56Z",
+    "https://www.comss.ru/page.php?id=22183": "2026-12-08T09:27:56Z",
+    "https://www.comss.ru/page.php?id=23141": "2026-12-08T09:27:56Z",
+    "https://www.comss.ru/page.php?id=23226": "2026-12-08T09:27:56Z",
+    "https://www.comss.ru/page.php?id=23312": "2026-12-08T09:27:56Z",
+    "https://www.comss.ru/page.php?id=5230": "2026-12-08T09:27:56Z",
+    "https://www.comss.ru/page.php?id=5232": "2026-12-08T09:27:56Z",
+    "https://www.comss.ru/page.php?id=6791": "2026-12-08T09:27:56Z",
+    "https://www.comss.ru/page.php?id=6922": "2026-12-08T09:27:56Z",
+    "https://www.comss.ru/page.php?id=7968": "2026-12-08T09:27:56Z",
+    "https://www.giveawayoftheday.com/coolmuster-pdf-to-word-converter-2-3-3-3": "2026-12-08T09:27:56Z",
+    "https://www.giveawayoftheday.com/coolmuster-pdf-to-word-converter-2-3-3-3/": "2026-12-08T09:27:56Z",
+    "https://www.giveawayoftheday.com/minitool-video-converter-6-1": "2026-12-08T09:27:56Z",
+    "https://www.giveawayoftheday.com/minitool-video-converter-6-1/": "2026-12-08T09:27:56Z"
+  }
 }

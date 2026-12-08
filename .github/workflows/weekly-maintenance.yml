@@ -9,8 +9,11 @@ on:
 permissions:
   contents: write
 
-# نفس مجموعة الـ concurrency بتاعة باقي التشغيلات اللي بتكتب state
-# (شوف check-feeds.yml) — مفيش تشغيلين بيكتبوا في نفس الوقت.
+# مجموعة concurrency خاصة بالصيانة الأسبوعية — مختلفة عن مجموعات
+# check-feeds و bot-poll (كل ووركفلو ليه مجموعته الخاصة، شوف
+# check-feeds.yml). التشغيلات المتزامنة من الووركفلوهات التانية
+# مبتتلغيش هنا، والتعارض على bot-state.json / seen.json بيتحل
+# بسكربت push-state.sh (دمج + إعادة محاولة) مش بالتسلسل.
 concurrency:
   group: weekly-maintenance
   cancel-in-progress: false
@@ -18,6 +21,7 @@ concurrency:
 jobs:
   maintenance:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -28,8 +32,9 @@ jobs:
       - name: Prune seen.json and refresh README status
         run: python3 maintenance.py
       - name: Commit changes
+        if: always()
         # push-state.sh: بيدفع الحالة، ولو حصل rebase conflict بيدمج
-        # bot-state.json وبيعاود المحاولة؛ ولو فشل في الآخر بيفشّل
-        # التشغيل بصوت عالي بدل ما يسكّت على ضياع الدفع.
+        # bot-state.json و seen.json وبيعاود المحاولة؛ ولو فشل في الآخر
+        # بيفشّل التشغيل بصوت عالي بدل ما يسكّت على ضياع الدفع.
         run: |
           bash .github/scripts/push-state.sh "chore: weekly maintenance (prune seen + status)"

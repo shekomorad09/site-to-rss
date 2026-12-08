@@ -9,6 +9,12 @@ on:
 permissions:
   contents: write
 
+# نفس مجموعة الـ concurrency بتاعة باقي التشغيلات اللي بتكتب state
+# (شوف check-feeds.yml) — مفيش تشغيلين بيكتبوا في نفس الوقت.
+concurrency:
+  group: site-to-rss-state
+  cancel-in-progress: false
+
 jobs:
   maintenance:
     runs-on: ubuntu-latest
@@ -22,11 +28,8 @@ jobs:
       - name: Prune seen.json and refresh README status
         run: python3 maintenance.py
       - name: Commit changes
+        # push-state.sh: بيدفع الحالة، ولو حصل rebase conflict بيدمج
+        # bot-state.json وبيعاود المحاولة؛ ولو فشل في الآخر بيفشّل
+        # التشغيل بصوت عالي بدل ما يسكّت على ضياع الدفع.
         run: |
-          git config user.name "site-to-rss bot"
-          git config user.email "actions@github.com"
-          git add -A
-          git diff --cached --quiet && exit 0
-          git commit -m "chore: weekly maintenance (prune seen + status)"
-          git pull --rebase origin main || { git rebase --abort; echo "rebase conflict, skipping push"; exit 0; }
-          git push
+          bash .github/scripts/push-state.sh "chore: weekly maintenance (prune seen + status)"

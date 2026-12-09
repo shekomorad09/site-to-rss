@@ -93,9 +93,8 @@ Tests:
       buttons stay as the menu content; send_with_photo's optional
       reply_markup never changes check-feeds posting (None = old
       behaviour exactly)
-  T20 long-poll loop, local-file state, answer-first (Phase B, PREPARE
-      ONLY — dormant, nothing invokes the loop yet): poll_loop() loops
-      getUpdates(timeout=30), handles each update via the same
+  T20 long-poll loop, local-file state, answer-first (Phase B): poll_loop()
+      loops getUpdates(timeout=30), handles each update via the same
       _handle_update() as one-shot poll(), persists the offset after
       every update, and stops after max_rounds; a failed fetch round
       is logged + retried, never fatal; handle_callback answers FIRST
@@ -106,7 +105,8 @@ Tests:
       and never touches the git-tracked bot-state.json, while the
       default Bot still uses bot-state.json and one-shot poll() still
       calls get_updates(offset) with no timeout; bot-poll.yml still
-      invokes --poll and never mentions --poll-loop
+      invokes --poll and never mentions --poll-loop. The loop itself
+      is invoked only by the dormant bot-poll-loop.yml workflow (T22).
   T21 stale-tap tolerance (Phase 4, tests only — NO production change):
       handle_callback already swallows ANY answerCallbackQuery failure
       (try/except since 5fd2829, proved by T20d) and dispatches
@@ -118,14 +118,34 @@ Tests:
       (answer recorded, then dispatch) is unchanged, and the
       check-feeds path (post_item / --check) never touches
       handle_callback or answer_callback_query.
+  T22 chained 6h poll loop (9 Dec 2026): poll_loop(max_minutes=…) stops
+      on the wall-clock bound (0 = before the first round; a faked
+      clock proves a 1-minute bound stops after ~60 s of rounds);
+      SIGTERM sets a stop flag and the loop exits cleanly after the
+      current round with handlers restored; BotAPI honours a
+      TELEGRAM_API_BASE_URL override against the repo's own stub
+      server (loopback only) and defaults to api.telegram.org when
+      unset; the loop workflow is dormant (workflow_dispatch only, no
+      schedule/push/cron), one concurrency group, 360-minute job
+      timeout, 330-minute default bound; the chain script dispatches
+      the next run with the budget decremented (stub gh), skips when
+      another run is pending or the budget is 0, and fails loudly
+      after 3 failed dispatches; the sync script persists the local
+      offset into the tracked bot-state.json through a local bare git
+      remote and is a no-op in trial mode; the run script seeds the
+      local state from the tracked file on a live start and keeps the
+      trial run fully isolated from the tracked state.
 """
 import json
 import os
 import py_compile
 import re
 import shutil
+import signal
+import subprocess
 import sys
 import tempfile
+import threading
 import xml.etree.ElementTree as ET
 from datetime import date
 from pathlib import Path
@@ -3653,9 +3673,10 @@ _bot_src20 = open(os.path.join(SRC, "bot.py"), encoding="utf-8").read()
 check("T20g bot-poll.yml still runs one-shot --poll, never --poll-loop",
       "python3 bot.py --poll" in _poll_yml20
       and "--poll-loop" not in _poll_yml20)
-check("T20g2 poll_loop() has exactly one call site (--poll-loop in main)",
-      _bot_src20.count(".poll_loop()") == 1
-      and '"--poll-loop"' in _bot_src20)
+check("T20g2 poll_loop() has exactly one call site (--poll-loop in main, with max_minutes)",
+      _bot_src20.count(".poll_loop(") == 1
+      and '"--poll-loop"' in _bot_src20
+      and "bot.poll_loop(max_minutes=max_minutes)" in _bot_src20)
 
 botmod.PACE_SECONDS = 1.0  # restore
 
@@ -3732,6 +3753,339 @@ check("T21d check-feeds path untouched: post_item has no callback refs, "
       and "check_and_post()" in _check_slice21
       and "handle_callback" not in _check_slice21
       and ".poll()" not in _check_slice21)
+
+# ------------------------------------------------------------------ T22
+# Chained 6h poll loop (9 Dec 2026): max_minutes bound, SIGTERM graceful
+# stop, TELEGRAM_API_BASE_URL override for the trial stub, dormant
+# workflow structure, chain script (stub gh), sync script + run script
+# against local git remotes. Hermetic: loopback stub server, stub gh,
+# local bare git remote — no live Telegram, no network.
+
+# (أ) max_minutes=0 بيوقف قبل أول جولة أصلاً، من غير أي getUpdates.
+class _CountingLoopAPI22(FakeAPI):
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
+    def get_updates(self, offset, timeout=0):
+        self.calls += 1
+        return []
+
+
+_loop_state22a = os.path.join(TMP, "loop-state-22a.json")
+with open(_loop_state22a, "w", encoding="utf-8") as fh:
+    json.dump({"offset": 8001, "allowed_chat_ids": [111],
+               "last_check": None, "last_poll": None}, fh)
+api_mm0 = _CountingLoopAPI22()
+b_mm0 = botmod.Bot(api_mm0, env={}, state_file=_loop_state22a)
+n_mm0 = b_mm0.poll_loop(max_rounds=100, max_minutes=0)
+check("T22a max_minutes=0 stops before the first round, no fetch",
+      n_mm0 == 0 and api_mm0.calls == 0)
+
+# (ب) ساعة مزيّفة: جولة واحدة بتعدّي 61 ثانية، فحد الدقيقة الواحدة
+# بيوقف الحلقة بعد الجولة دي.
+_loop_state22b = os.path.join(TMP, "loop-state-22b.json")
+with open(_loop_state22b, "w", encoding="utf-8") as fh:
+    json.dump({"offset": 8011, "allowed_chat_ids": [111],
+               "last_check": None, "last_poll": None}, fh)
+api_mm = _LoopAPI([[], [], [], []])
+b_mm = botmod.Bot(api_mm, env={}, state_file=_loop_state22b)
+_clock22 = [0.0]
+_orig_mono22 = botmod.time.monotonic
+botmod.time.monotonic = lambda: _clock22[0]
+_orig_gu22 = api_mm.get_updates
+
+
+def _ticking_gu22(offset, timeout=0):
+    _clock22[0] += 61.0
+    return _orig_gu22(offset, timeout)
+
+
+api_mm.get_updates = _ticking_gu22
+try:
+    n_mm = b_mm.poll_loop(max_minutes=1)
+finally:
+    botmod.time.monotonic = _orig_mono22
+check("T22b max_minutes=1 with a faked clock stops after ~60s of rounds",
+      n_mm == 0 and api_mm.timeouts == [30])
+
+# (ج) SIGTERM أثناء جولة: الحلقة بتخلّص الجولة وبتخرج نظيف،
+# والـ handlers القديمة بترجع زي ما كانت.
+_prev_term22 = signal.getsignal(signal.SIGTERM)
+_prev_int22 = signal.getsignal(signal.SIGINT)
+
+
+class _SigtermAPI22(FakeAPI):
+    def __init__(self):
+        super().__init__()
+        self.n = 0
+
+    def get_updates(self, offset, timeout=0):
+        self.n += 1
+        if self.n == 1:
+            os.kill(os.getpid(), signal.SIGTERM)
+        return []
+
+
+_loop_state22c = os.path.join(TMP, "loop-state-22c.json")
+with open(_loop_state22c, "w", encoding="utf-8") as fh:
+    json.dump({"offset": 8021, "allowed_chat_ids": [111],
+               "last_check": None, "last_poll": None}, fh)
+api_sig = _SigtermAPI22()
+b_sig = botmod.Bot(api_sig, env={}, state_file=_loop_state22c)
+n_sig = b_sig.poll_loop()
+check("T22c SIGTERM stops the loop cleanly after the current round, "
+      "handlers restored",
+      n_sig == 0 and api_sig.n == 1
+      and signal.getsignal(signal.SIGTERM) == _prev_term22
+      and signal.getsignal(signal.SIGINT) == _prev_int22)
+
+# (د) TELEGRAM_API_BASE_URL: الـ BotAPI الحقيقي بيكلم الـ stub بتاع
+# الريبو نفسه (loopback) وبيستقبل التحديث المجهز، ومن غير المتغير
+# بيرجع لـ api.telegram.org.
+import importlib.util as _ilu22
+from http.server import ThreadingHTTPServer as _THS22
+_stub_spec22 = _ilu22.spec_from_file_location(
+    "stub_telegram22",
+    os.path.join(SRC, ".github/scripts/stub-telegram.py"))
+_stub22 = _ilu22.module_from_spec(_stub_spec22)
+_stub_spec22.loader.exec_module(_stub22)
+_stub22.STATE.get_updates_calls = 0
+_stub22.STATE.sent = []
+_srv22 = _THS22(("127.0.0.1", 0), _stub22.Handler)
+_srv_thread22 = threading.Thread(target=_srv22.serve_forever, daemon=True)
+_srv_thread22.start()
+_stub_port22 = _srv22.server_address[1]
+_prev_base22 = os.environ.get("TELEGRAM_API_BASE_URL")
+os.environ["TELEGRAM_API_BASE_URL"] = f"http://127.0.0.1:{_stub_port22}"
+try:
+    api_real22 = botmod.BotAPI("dummy-token")
+    got22 = api_real22.get_updates(9000001, 30)
+    api_real22.send_message(111, "hello from T22d")
+finally:
+    if _prev_base22 is None:
+        os.environ.pop("TELEGRAM_API_BASE_URL", None)
+    else:
+        os.environ["TELEGRAM_API_BASE_URL"] = _prev_base22
+    _srv22.shutdown()
+    _srv22.server_close()
+_base_default22 = botmod.BotAPI("dummy-token").base
+check("T22d API base override hits the repo stub (canned update + "
+      "sendMessage recorded), unset defaults to api.telegram.org",
+      got22 == [{"update_id": 9000001,
+                 "message": {"chat": {"id": 111}, "text": "/list"}}]
+      and len(_stub22.STATE.sent) == 1
+      and _stub22.STATE.sent[0].get("chat_id") == 111
+      and _base_default22 == "https://api.telegram.org/botdummy-token")
+
+# (هـ) بنية الـ workflow: ساكن — workflow_dispatch بس، من غير schedule
+# أو push أو cron؛ مجموعة تزامن واحدة، تايم أوت 360 دقيقة، والحد
+# الافتراضي 330 دقيقة؛ والـ bot-poll.yml لسه زي ما هو.
+_loop_yml22 = open(os.path.join(SRC,
+                                ".github/workflows/bot-poll-loop.yml"),
+                   encoding="utf-8").read()
+_on22 = re.search(r"^on:\n((?:  .*\n)+)", _loop_yml22, re.M).group(1)
+_poll_yml22 = open(os.path.join(SRC, ".github/workflows/bot-poll.yml"),
+                   encoding="utf-8").read()
+check("T22e loop workflow dormant: workflow_dispatch only, no "
+      "schedule/push/cron; own concurrency group; 360m job, 330m bound",
+      "workflow_dispatch:" in _on22
+      and "\n  schedule:" not in _on22 and "\n  push:" not in _on22
+      and "cron:" not in _loop_yml22
+      and "group: bot-poll-loop" in _loop_yml22
+      and "cancel-in-progress: false" in _loop_yml22
+      and "timeout-minutes: 360" in _loop_yml22
+      and 'default: "330"' in _loop_yml22
+      and 'default: "-1"' in _loop_yml22
+      and "run-poll-loop.sh" in _loop_yml22
+      and "sync-loop-state.sh" in _loop_yml22
+      and "chain-poll-loop.sh" in _loop_yml22
+      and "python3 bot.py --poll" not in _loop_yml22
+      and "bot-poll.yml" not in _loop_yml22.split("jobs:")[1])
+check("T22e2 bot-poll.yml untouched by the chaining change",
+      "python3 bot.py --poll" in _poll_yml22
+      and "--poll-loop" not in _poll_yml22
+      and "bot-poll-loop" not in _poll_yml22)
+
+# (و) سكربت السلسلة مع gh مزيّف: بيطلق بالميزانية منقّصة، بيتخطى لو
+# فيه تشغيل تاني معلّق أو الميزانية صفر، وبيفشل بصوت عالي بعد 3
+# محاولات فاشلة.
+_ghbin22 = os.path.join(TMP, "gh-stub-bin")
+os.makedirs(_ghbin22, exist_ok=True)
+_ghlog22 = os.path.join(TMP, "gh-stub.log")
+with open(os.path.join(_ghbin22, "gh"), "w", encoding="utf-8") as fh:
+    fh.write("#!/bin/sh\n"
+             "echo \"$@\" >> \"$GH_STUB_LOG\"\n"
+             "if [ \"$1\" = \"api\" ]; then\n"
+             "  if [ \"$GH_STUB_API_FAIL\" = \"1\" ]; then exit 1; fi\n"
+             "  echo \"$GH_STUB_PENDING\"\n"
+             "  exit 0\n"
+             "fi\n"
+             "exit ${GH_STUB_RUN_EXIT:-0}\n")
+os.chmod(os.path.join(_ghbin22, "gh"), 0o755)
+with open(os.path.join(_ghbin22, "sleep"), "w", encoding="utf-8") as fh:
+    fh.write("#!/bin/sh\n# no-op sleep: the chain script's 20s retry wait\n")
+os.chmod(os.path.join(_ghbin22, "sleep"), 0o755)
+_chain22 = os.path.join(SRC, ".github/scripts/chain-poll-loop.sh")
+_env22 = dict(os.environ, PATH=_ghbin22 + ":" + os.environ["PATH"],
+              GH_STUB_LOG=_ghlog22)
+
+
+def _run_chain22(pending, run_exit, *args):
+    if os.path.exists(_ghlog22):
+        os.remove(_ghlog22)
+    env = dict(_env22, GH_STUB_PENDING=str(pending),
+               GH_STUB_RUN_EXIT=str(run_exit))
+    r = subprocess.run(["bash", _chain22, "bot-poll-loop.yml", "o/r",
+                        "123", "trial", "3"] + list(args),
+                       env=env, capture_output=True, text=True)
+    log = ""
+    if os.path.exists(_ghlog22):
+        log = open(_ghlog22, encoding="utf-8").read()
+    return r.returncode, log
+
+
+_rc22a, _log22a = _run_chain22(0, 0, "1")
+_rc22b, _log22b = _run_chain22(2, 0, "1")
+_rc22c, _log22c = _run_chain22(0, 0, "0")
+_rc22d, _log22d = _run_chain22(0, 0, "-1")
+_rc22e, _log22e = _run_chain22(0, 1, "1")
+check("T22f chain script: dispatches with budget decremented (1->0), "
+      "skips on pending run or budget 0, unlimited stays -1, 3 failed "
+      "dispatches exit 1",
+      _rc22a == 0 and "chain_budget=0" in _log22a
+      and "mode=trial" in _log22a and "max_minutes=3" in _log22a
+      and _rc22b == 0 and "workflow run" not in _log22b
+      and _rc22c == 0 and _log22c == ""
+      and _rc22d == 0 and "chain_budget=-1" in _log22d
+      and _rc22e == 1 and _log22e.count("workflow run") == 3)
+
+# (ز) سكربت المزامنة ضد remote bare محلي: الـ offset المحلي بيتثبت
+# في bot-state.json المتتبَّع وبيوصل للـ remote؛ وفي وضع التجربة
+# مفيش أي commit.
+_repo22 = os.path.join(TMP, "chain-repo")
+_remote22 = os.path.join(TMP, "chain-remote.git")
+subprocess.run(["git", "init", "--bare", "-q", _remote22], check=True)
+os.makedirs(os.path.join(_repo22, ".github/scripts"), exist_ok=True)
+subprocess.run(["git", "init", "-q", "-b", "main", _repo22], check=True)
+for _f in ("sync-loop-state.sh", "push-state.sh", "merge-state.py",
+           "merge-seen.py"):
+    shutil.copy(os.path.join(SRC, ".github/scripts", _f),
+                os.path.join(_repo22, ".github/scripts", _f))
+with open(os.path.join(_repo22, "bot-state.json"), "w",
+          encoding="utf-8") as fh:
+    json.dump({"offset": 100, "allowed_chat_ids": [111],
+               "last_check": None, "last_poll": None}, fh)
+with open(os.path.join(_repo22, "seen.json"), "w",
+          encoding="utf-8") as fh:
+    json.dump({"guids": [], "last_check": None}, fh)
+# Local-only files (loop state, stub log) must stay out of git, or
+# push-state.sh's `git add -A` would commit them and skew the counts.
+with open(os.path.join(_repo22, ".gitignore"), "w",
+          encoding="utf-8") as fh:
+    fh.write("bot-state.local.json\nstub-telegram.log\nloop-state.json\n"
+             "__pycache__/\n*.pyc\n")
+
+
+def _git22(*args, cwd=None):
+    return subprocess.run(["git"] + list(args), cwd=cwd or _repo22,
+                          capture_output=True, text=True, check=True)
+
+
+_git22("config", "user.name", "t22")
+_git22("config", "user.email", "t22@example.com")
+_git22("remote", "add", "origin", _remote22)
+_git22("add", "-A")
+_git22("commit", "-q", "-m", "seed")
+_git22("push", "-q", "-u", "origin", "main")
+_ncommits22_0 = int(_git22("rev-list", "--count", "HEAD").stdout.strip())
+with open(os.path.join(_repo22, "loop-state.json"), "w",
+          encoding="utf-8") as fh:
+    json.dump({"offset": 105, "allowed_chat_ids": [111],
+               "last_check": None, "last_poll": None}, fh)
+_env_sync22 = dict(os.environ, BOT_STATE_FILE="loop-state.json")
+_r22 = subprocess.run(["bash", ".github/scripts/sync-loop-state.sh",
+                       "Loop state test"], cwd=_repo22, env=_env_sync22,
+                      capture_output=True, text=True)
+_pushed22 = subprocess.run(
+    ["git", "show", "origin/main:bot-state.json"], cwd=_repo22,
+    capture_output=True, text=True, check=True).stdout
+_ncommits22_1 = int(_git22("rev-list", "--count", "HEAD").stdout.strip())
+_r22b = subprocess.run(["bash", ".github/scripts/sync-loop-state.sh",
+                        "Loop state test"], cwd=_repo22, env=_env_sync22,
+                       capture_output=True, text=True)
+_ncommits22_2 = int(_git22("rev-list", "--count", "HEAD").stdout.strip())
+_env_trial22 = dict(_env_sync22, LOOP_TRIAL="1")
+with open(os.path.join(_repo22, "loop-state.json"), "w",
+          encoding="utf-8") as fh:
+    json.dump({"offset": 999, "allowed_chat_ids": [111],
+               "last_check": None, "last_poll": None}, fh)
+_r22c = subprocess.run(["bash", ".github/scripts/sync-loop-state.sh",
+                        "Loop state test"], cwd=_repo22, env=_env_trial22,
+                       capture_output=True, text=True)
+_ncommits22_3 = int(_git22("rev-list", "--count", "HEAD").stdout.strip())
+_tracked22 = json.load(open(os.path.join(_repo22, "bot-state.json"),
+                            encoding="utf-8"))
+check("T22g sync script persists the local offset to tracked "
+      "bot-state.json + remote, is a no-op with no diff, and never "
+      "pushes in trial mode",
+      _r22.returncode == 0 and json.loads(_pushed22)["offset"] == 105
+      and _ncommits22_1 == _ncommits22_0 + 1
+      and _r22b.returncode == 0 and _ncommits22_2 == _ncommits22_1
+      and _r22c.returncode == 0 and _ncommits22_3 == _ncommits22_2
+      and _tracked22["offset"] == 105)
+
+# (ح) سكربت التشغيل: في الوضع الحي بلا توكن بيزرع الحالة المحلية من
+# الملف المتتبَّع (استئناف)، وفي وضع التجربة بيشغّل الحلقة على الـ stub
+# وبيفضل معزول تماماً عن الملف المتتبَّع.
+for _f in ("bot.py", "generate_feed.py", "sources.json",
+           "templates.json", "stub-telegram.py"):
+    _src22 = (os.path.join(SRC, ".github/scripts", _f)
+              if _f == "stub-telegram.py"
+              else os.path.join(SRC, _f))
+    shutil.copy(_src22, os.path.join(_repo22, _f)
+                if _f != "stub-telegram.py"
+                else os.path.join(_repo22, ".github/scripts", _f))
+shutil.copy(os.path.join(SRC, ".github/scripts/run-poll-loop.sh"),
+            os.path.join(_repo22, ".github/scripts/run-poll-loop.sh"))
+# Commit the copied run files first, so the run script's final sync
+# (git add -A) finds no diff of its own to commit.
+_git22("add", "-A")
+_git22("commit", "-q", "-m", "t22 run files")
+_ncommits22_base = int(_git22("rev-list", "--count", "HEAD").stdout.strip())
+_env_run22 = dict(os.environ, ALLOWED_CHAT_IDS="111",
+                  LOOP_SYNC_INTERVAL_SECONDS="60",
+                  STUB_PORT="18098", TELEGRAM_BOT_TOKEN="")
+_r22live = subprocess.run(
+    ["bash", ".github/scripts/run-poll-loop.sh", "0.01", "live"],
+    cwd=_repo22, env=_env_run22, capture_output=True, text=True)
+_live_local22 = json.load(open(os.path.join(_repo22,
+                                            "bot-state.local.json"),
+                               encoding="utf-8"))
+_ncommits22_4 = int(_git22("rev-list", "--count", "HEAD").stdout.strip())
+_r22trial = subprocess.run(
+    ["bash", ".github/scripts/run-poll-loop.sh", "0.05", "trial"],
+    cwd=_repo22, env=_env_run22, capture_output=True, text=True)
+_trial_local22 = json.load(open(os.path.join(_repo22,
+                                             "bot-state.local.json"),
+                                encoding="utf-8"))
+_ncommits22_5 = int(_git22("rev-list", "--count", "HEAD").stdout.strip())
+_tracked22b = json.load(open(os.path.join(_repo22, "bot-state.json"),
+                             encoding="utf-8"))
+_stub_log22 = ""
+_stub_log_path22 = os.path.join(_repo22, "stub-telegram.log")
+if os.path.exists(_stub_log_path22):
+    _stub_log22 = open(_stub_log_path22, encoding="utf-8").read()
+check("T22h run script seeds local state from tracked on a live start; "
+      "trial run handles the stub update, advances the local offset, "
+      "and never touches tracked state or git history",
+      _r22live.returncode == 0 and _live_local22["offset"] == 105
+      and _ncommits22_4 == _ncommits22_base
+      and _r22trial.returncode == 0
+      and _trial_local22["offset"] == 9000002
+      and _tracked22b["offset"] == 105
+      and _ncommits22_5 == _ncommits22_base
+      and "sendMessage" in _stub_log22)
 
 print()
 print(f"TOTAL: {len(PASS)} passed, {len(FAIL)} failed")

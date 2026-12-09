@@ -27,10 +27,11 @@ import re
 import sys
 import time
 import html as htmlmod
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from urllib.request import Request, urlopen
 from urllib.parse import urljoin
+from zoneinfo import ZoneInfo
 import xml.etree.ElementTree as ET
 
 
@@ -122,6 +123,43 @@ def normalize_date(s):
         except ValueError:
             return ""
     return ""
+
+
+CAIRO_TZ = ZoneInfo("Africa/Cairo")
+
+
+def cairo_today(now=None):
+    """Cairo calendar date. `now` (an aware datetime) is injectable
+    so tests can freeze the day; defaults to right now (UTC)."""
+    if now is None:
+        now = datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    return now.astimezone(CAIRO_TZ).date()
+
+
+def filter_recent_items(items, today=None):
+    """Keep only items dated today or yesterday (Cairo calendar
+    dates); drop future-dated, older, and undated items.
+
+    COMSS prints Moscow dates; Cairo (UTC+2) vs Moscow (UTC+3) agree
+    except ~1 h around midnight, and the today+yesterday window
+    neutralizes that edge."""
+    if today is None:
+        today = cairo_today()
+    yesterday = today - timedelta(days=1)
+    kept = []
+    for it in items:
+        d = normalize_date(it.get("date") or "")
+        if not d:
+            continue
+        try:
+            dd = date.fromisoformat(d)
+        except ValueError:
+            continue
+        if dd == today or dd == yesterday:
+            kept.append(it)
+    return kept
 
 
 def load_sources(path=None):
@@ -255,8 +293,10 @@ def _strip_ns(tag):
     return tag.rsplit("}", 1)[-1]
 
 
-def parse_feed_xml(text, base):
-    """RSS 2.0 أو Atom -> نفس شكل عناصر المحوّلات التانية."""
+def parse_feed_xml(text, base, today=None):
+    """RSS 2.0 أو Atom -> نفس شكل عناصر المحوّلات التانية.
+    Day filter (9 Dec 2026): only today + yesterday items are kept —
+    a rolling mirror feed must never re-surface week-old offers."""
     try:
         root = ET.fromstring(text)
     except ET.ParseError:
@@ -308,7 +348,7 @@ def parse_feed_xml(text, base):
                 "desc": desc,
                 "image": img,
             })
-    return items
+    return filter_recent_items(items, today=today)
 
 
 def detect_feed_url(html, base):
@@ -428,8 +468,13 @@ ADAPTERS = {
 }
 
 
-def fetch_items(key, src):
+def fetch_items(key, src, today=None):
     """يسحب القسم ويرجع (items, how) — how: اسم الطريقة اللي اشتغلت.
+
+    Day filter (9 Dec 2026): the comss adapter and the rss /
+    discovered-feed paths keep only today + yesterday items (Cairo
+    dates); generic-html and giveaway are unfiltered — generic has no
+    reliable date and giveaway is a single daily card.
 
     Raises FeedFetchError if the list page itself cannot be fetched
     (network / HTTP error) — the caller must not mistake that for an
@@ -443,16 +488,18 @@ def fetch_items(key, src):
         raise FeedFetchError(
             f"fetch failed for {src['list_url']}: {e}") from e
     if adapter == "rss" or looks_like_feed(html):
-        return parse_feed_xml(html, src["base"]), "rss-feed"
+        return parse_feed_xml(html, src["base"], today=today), "rss-feed"
     if adapter == "comss":
-        return parse_comss_list(html, src["base"]), "comss"
+        return (filter_recent_items(
+                    parse_comss_list(html, src["base"]), today=today),
+                "comss")
     if adapter == "giveaway":
         return parse_giveaway_list(html, src["base"]), "giveaway"
     feed_url = detect_feed_url(html, src["base"])
     if feed_url:
         try:
             feed_html = decode_html(fetch(feed_url))
-            items = parse_feed_xml(feed_html, src["base"])
+            items = parse_feed_xml(feed_html, src["base"], today=today)
             if items:
                 return items, "rss-discovered"
         except Exception as e:
@@ -461,11 +508,11 @@ def fetch_items(key, src):
 
 
 # ------------------------------------------------------------------- build
-def build_feed(key, out_path, sources=None):
+def build_feed(key, out_path, sources=None, today=None):
     sources = sources or load_sources()
     src = sources[key]
     print(f"[{key}] fetching list: {src['list_url']}")
-    items, how = fetch_items(key, src)
+    items, how = fetch_items(key, src, today=today)
     print(f"[{key}] {len(items)} items via {how}")
     if not items:
         # أمان: فيد فاضي ماينفعش يمسح القديم — سيب الملف زي ما هو.

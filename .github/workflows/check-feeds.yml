@@ -3,20 +3,28 @@ name: Check feeds and notify
 on:
   schedule:
     # 3 مرات في اليوم: 06:00 و 08:30 و 18:00 UTC
-    # = 08:00 و 10:30 و 20:00 بتوقيت القاهرة.
+    # = 08:00 و 10:30 و 20:00 بتوقيت القاهرة (شتاءً فقط — شوف
+    # ملحوظات التوقيت الصيفي في README).
     # فحص 10:30 بيلحق جديد COMSS اللي بينزل حوالي 10:00 بدل ما
     # يستنى لفحص 20:00.
     - cron: "0 6 * * *"
     - cron: "30 8 * * *"
     - cron: "0 18 * * *"
   workflow_dispatch: # تشغيل يدوي من زر Run workflow
+    inputs:
+      window_key:
+        description: "مفتاح النافذة (YYYY-MM-DD-06/08/18) — اختياري. لو اتساب فاضي التشغيل اليدوي بيشتغل من غير بوابة."
+        required: false
+        default: ""
 
 permissions:
   contents: write
 
 # كل ووركفلو ليه مجموعته الخاصة: تشغيل فحص في الانتظار مبيتلغيش
-# لما سلسلة الـ poll تطلق تشغيل poll جديد (ده اللي لغى فحص إعادة
-# الإرسال 48028727889). التعارض على bot-state.json بيتحل بسكربت
+# لما سلسلة الـ poll تطلق تشغيل poll جديد. (ملحوظة: مجموعة
+# cancel-in-progress: false مبتتلغيش تشغيل في الانتظار أصلاً —
+# إلغاء فحص إعادة الإرسال 48028727889 ماكانش بسبب المجموعة،
+# الأرجح إنه إلغاء يدوي.) التعارض على bot-state.json بيتحل بسكربت
 # push-state.sh (دمج + إعادة محاولة) مش بالتسلسل.
 concurrency:
   group: check-feeds
@@ -30,22 +38,51 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Skip if this window already completed
+        id: gate
+        # B1: بوابة الإكمال. مفتاح النافذة بيتحسب من نص الـ cron
+        # (github.event.schedule) عن طريق window.sh، وقاعدة واحدة بس:
+        # تخطَّ لو العلامة .github/last-check-completed >= المفتاح.
+        # مفيش قاعدة "تشغيل مجدول خارج أي نافذة يتخطى" — الـ cron
+        # المتأخر (GitHub بيطلقه بعد ~50 دقيقة) هو النسخة الاحتياطية
+        # لما إرسال الـ poll يفوّت النافذة، فلازم يشتغل مش يتخطى.
+        # التشغيل اليدوي من غير window_key بيشتغل من غير بوابة.
+        run: |
+          source .github/scripts/window.sh
+          GATE_EVENT_NAME="${{ github.event_name }}" \
+          GATE_EVENT_SCHEDULE="${{ github.event.schedule }}" \
+          GATE_INPUT_WINDOW_KEY="${{ inputs.window_key }}" \
+          bash .github/scripts/check-gate.sh
       - uses: actions/setup-python@v5
+        if: steps.gate.outputs.skip != 'true'
         with:
           python-version: "3.12"
       - name: Install image tools
+        if: steps.gate.outputs.skip != 'true'
         run: pip install Pillow
       - name: Generate feeds and post current items
+        if: steps.gate.outputs.skip != 'true'
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           ALLOWED_CHAT_IDS: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python3 bot.py --check
+      - name: Record completed window
+        # B1: العلامة معناها "الفحص اكتمل بنجاح" — بتتكتب هنا بس،
+        # بعد نجاح الفحص (if: success())، وبتتدفع في نفس الـ commit
+        # بتاع حالة التشغيل (خطوة Commit اللي بعدها). فحص فاشل مبيتكتبش
+        # علامة، فالـ cron المتأخر أو الـ watchdog يقدروا يعيدوه.
+        # تشغيل متخطَّى أو يدوي من غير مفتاح مبيكتبش علامة.
+        if: success() && steps.gate.outputs.skip != 'true' && steps.gate.outputs.window_key != ''
+        run: |
+          mkdir -p .github
+          echo "${{ steps.gate.outputs.window_key }}" > .github/last-check-completed
+          echo "Recorded completed window ${{ steps.gate.outputs.window_key }}."
       - name: Commit changes
         if: always()
         # push-state.sh: بيدفع الحالة، ولو حصل rebase conflict بيدمج
-        # bot-state.json و seen.json وبيعاود المحاولة؛ ولو فشل في الآخر
-        # بيفشّل التشغيل بصوت عالي بدل ما يسكّت على ضياع الدفع (زي اللي
-        # حصل في تشغيل 48024284390).
+        # bot-state.json و seen.json والعلامة (أحدث قيمة صحيحة تكسب)
+        # وبيعاود المحاولة؛ ولو فشل في الآخر بيفشّل التشغيل بصوت عالي
+        # بدل ما يسكّت على ضياع الدفع (زي اللي حصل في تشغيل 48024284390).
         run: |
           bash .github/scripts/push-state.sh "Check feeds: $(date -u +%Y-%m-%dT%H:%M)"

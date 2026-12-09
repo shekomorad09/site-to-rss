@@ -20,16 +20,5 @@
     "list_url": "https://www.giveawayoftheday.com/",
     "name": "Giveaway of the Day",
     "template": "default"
-  },
-  "source": {
-    "adapter": "rss",
-    "base": "https://miraxd-max.github.io/",
-    "channel_desc": "miraxd-max.github.io",
-    "channel_link": "https://miraxd-max.github.io/comss-free-feed/comss-club.xml",
-    "channel_title": "miraxd-max.github.io",
-    "language": "en",
-    "list_url": "https://miraxd-max.github.io/comss-free-feed/comss-club.xml",
-    "name": "miraxd-max.github.io",
-    "template": "default"
   }
 }

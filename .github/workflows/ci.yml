@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        run: pip install -r requirements.txt
+      - name: Run test suite
+        # Hermetic: no live site fetches — list pages come from saved
+        # fixtures, article fetches fail fast, cover downloads use a
+        # locally generated image (see tests.py, T17h).
+        run: python3 tests.py
+      - name: shellcheck scripts
+        run: shellcheck .github/scripts/*.sh
+      - name: actionlint workflows
+        uses: rhysd/actionlint@v1
+        with:
+          args: -verbose

@@ -43,33 +43,17 @@ jobs:
           # و 18:00–18:14. نافذة 10:30 بتوقيت القاهرة (08:30 UTC)
           # بتلحق جديد COMSS اللي بينزل حوالي 10:00.
           # النافذة 15 دقيقة (وليست 5) لأن دورة الاستطلاع ~6 دقائق، فممكن
-          # تفوت نافذة 5 دقائق كاملة حسب الطور؛ ملف العلامة يضمن الإرسال
-          # مرة واحدة فقط لكل نافذة مهما اتسعت. التشغيلات متسلسلة
-          # (concurrency group) فالتشغيل التالي يرى العلامة بعد commit
-          # الخطوة التالية. الفحص نفسه آمن أصلاً ضد التكرار (seen.json).
-          HM=$(date -u +%H:%M)
-          KEY=""
-          case "$HM" in
-            06:0[0-9]|06:1[0-4]) KEY="$(date -u +%Y-%m-%d)-06" ;;
-            08:3[0-9]|08:4[0-4]) KEY="$(date -u +%Y-%m-%d)-08" ;;
-            18:0[0-9]|18:1[0-4]) KEY="$(date -u +%Y-%m-%d)-18" ;;
-          esac
-          if [ -z "$KEY" ]; then
-            echo "Outside check windows ($HM UTC), nothing to dispatch."
-            exit 0
-          fi
-          MARKER=".github/last-check-dispatch"
-          if [ "$(cat "$MARKER" 2>/dev/null)" = "$KEY" ]; then
-            echo "check-feeds already dispatched for window $KEY, skipping."
-            exit 0
-          fi
-          if gh workflow run check-feeds.yml --ref main --repo "${{ github.repository }}"; then
-            mkdir -p .github
-            echo "$KEY" > "$MARKER"
-            echo "Dispatched check-feeds for window $KEY."
-          else
-            echo "::warning::Failed to dispatch check-feeds for window $KEY, will retry next cycle."
-          fi
+          # تفوت نافذة 5 دقائق كاملة حسب الطور.
+          # المنطق كله في .github/scripts/dispatch-check.sh (بيستخدم
+          # window.sh): بيتخطى النافذة لو علامة الإكمال
+          # .github/last-check-completed وصلت لمفتاحها أو أحدث، ولو فيه
+          # فحص شغال أو في الانتظار. العلامة معناها "الفحص اكتمل بنجاح"
+          # وبيكتبها check-feeds.yml نفسه — مش هنا.
+          # ملحوظة: seen.json سجل فقط، مش حماية من التكرار — الفحص
+          # بيبعت كل العناصر الحالية في كل مرة (post-all، بقرار المالك).
+          # فمنع تكرار الفحص نفسه مسؤولية العلامة + حارس التشغيل هنا.
+          source .github/scripts/window.sh
+          bash .github/scripts/dispatch-check.sh
       - name: Commit changes
         if: always()
         # push-state.sh: بيدفع الحالة، ولو حصل rebase conflict بيدمج

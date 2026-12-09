@@ -107,6 +107,17 @@ Tests:
       default Bot still uses bot-state.json and one-shot poll() still
       calls get_updates(offset) with no timeout; bot-poll.yml still
       invokes --poll and never mentions --poll-loop
+  T21 stale-tap tolerance (Phase 4, tests only — NO production change):
+      handle_callback already swallows ANY answerCallbackQuery failure
+      (try/except since 5fd2829, proved by T20d) and dispatches
+      anyway, so a stale "query is too old" only loses the
+      spinner/toast, never the action. Locked in here: the exact
+      production failure shape (BotAPI.call's RuntimeError for an
+      ok:false 400) still dispatches, a non-stale answer failure
+      (network-style) is tolerated the same way, the normal path
+      (answer recorded, then dispatch) is unchanged, and the
+      check-feeds path (post_item / --check) never touches
+      handle_callback or answer_callback_query.
 """
 import json
 import os
@@ -3647,6 +3658,80 @@ check("T20g2 poll_loop() has exactly one call site (--poll-loop in main)",
       and '"--poll-loop"' in _bot_src20)
 
 botmod.PACE_SECONDS = 1.0  # restore
+
+# ------------------------------------------------------------------ T21
+# Phase 4 stale-tap tolerance: NO production change — handle_callback
+# already wraps the answer in try/except (bot.py, since 5fd2829) and
+# dispatches anyway. These checks lock that behaviour in, in the exact
+# failure shape BotAPI.call raises for an ok:false 400
+# ("Telegram answerCallbackQuery failed: Bad Request: query is too
+# old ..."), plus a non-stale answer failure and the normal path.
+
+class _StaleAnswerAPI(FakeAPI):
+    def answer_callback_query(self, callback_query_id, text=None):
+        raise RuntimeError(
+            "Telegram answerCallbackQuery failed: Bad Request: query "
+            "is too old and cannot be answered")
+
+
+api_stale21 = _StaleAnswerAPI()
+b_stale21 = botmod.Bot(api_stale21, env={})
+b_stale21.state["allowed_chat_ids"] = [111]
+_raised21a = None
+try:
+    b_stale21.handle_callback(_cb("c-stale21", "menu:list"))
+except Exception as e:
+    _raised21a = e
+check("T21a stale 'query is too old' (production raise shape) -> "
+      "action still runs, no exception escapes",
+      _raised21a is None
+      and any(s[0] == "message" and "comss-club" in s[2]
+              for s in api_stale21.sent))
+
+
+class _NetFailAnswerAPI(FakeAPI):
+    def answer_callback_query(self, callback_query_id, text=None):
+        raise RuntimeError(
+            "Telegram answerCallbackQuery failed: "
+            "<urlopen error timed out>")
+
+
+api_net21 = _NetFailAnswerAPI()
+b_net21 = botmod.Bot(api_net21, env={})
+b_net21.state["allowed_chat_ids"] = [111]
+_raised21b = None
+try:
+    b_net21.handle_callback(_cb("c-net21", "menu:status"))
+except Exception as e:
+    _raised21b = e
+check("T21b other answer failure (network-style) -> action still runs",
+      _raised21b is None
+      and any(s[0] == "message" for s in api_net21.sent))
+
+api_ok21 = FakeAPI()
+b_ok21 = botmod.Bot(api_ok21, env={})
+b_ok21.state["allowed_chat_ids"] = [111]
+b_ok21.handle_callback(_cb("c-ok21", "menu:list"))
+check("T21c normal path unchanged: answer recorded, then dispatch runs",
+      ("callback", "c-ok21", None) in api_ok21.sent
+      and api_ok21.sent.index(("callback", "c-ok21", None))
+      < [i for i, s in enumerate(api_ok21.sent)
+         if s[0] == "message" and "comss-club" in s[2]][0])
+
+_bot_src21 = open(os.path.join(SRC, "bot.py"), encoding="utf-8").read()
+_post_slice21 = _bot_src21.split("def post_item(")[1].split(
+    "def canonical_link(")[0]
+_check_slice21 = _bot_src21.split('elif mode == "--check":')[1].split(
+    'elif mode == "--poll-loop":')[0]
+check("T21d check-feeds path untouched: post_item has no callback refs, "
+      "handle_callback/answer_callback_query each have exactly one "
+      "call site, --check calls only check_and_post()",
+      "callback" not in _post_slice21.lower()
+      and _bot_src21.count("handle_callback") == 2
+      and _bot_src21.count("answer_callback_query") == 2
+      and "check_and_post()" in _check_slice21
+      and "handle_callback" not in _check_slice21
+      and ".poll()" not in _check_slice21)
 
 print()
 print(f"TOTAL: {len(PASS)} passed, {len(FAIL)} failed")

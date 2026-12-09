@@ -2162,7 +2162,9 @@ check("T16v1 fetch failure: check_failures set, last_check NOT "
 _orig_argv_v = sys.argv
 _had_tok_v = "TELEGRAM_BOT_TOKEN" in os.environ
 _orig_tok_v = os.environ.get("TELEGRAM_BOT_TOKEN")
-os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+# M1: token present here so exit 1 is attributable to the source
+# failure, not to the missing token.
+os.environ["TELEGRAM_BOT_TOKEN"] = "test-token"
 gf.build_feed = _build_v_fail
 sys.argv = ["bot.py", "--check"]
 try:
@@ -2175,6 +2177,8 @@ finally:
     sys.argv = _orig_argv_v
     if _had_tok_v:
         os.environ["TELEGRAM_BOT_TOKEN"] = _orig_tok_v
+    else:
+        os.environ.pop("TELEGRAM_BOT_TOKEN", None)
 check("T16v2 main() --check exits 1 when a source fails",
       _code_v1 == 1, f"code={_code_v1}")
 _reset_state(sources=_V_SRC,
@@ -2183,7 +2187,10 @@ _reset_state(sources=_V_SRC,
                     "last_check": "2026-12-01T00:00:00Z",
                     "last_poll": None})
 gf.build_feed = lambda key, out_path, sources=None: []
-os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+# M1: a missing token is now a fatal check failure, so the genuine
+# empty-feed success path needs a token (target comes from the state
+# allowed_chat_ids [111] set above) to be testable at all.
+os.environ["TELEGRAM_BOT_TOKEN"] = "test-token"
 sys.argv = ["bot.py", "--check"]
 try:
     botmod.main()
@@ -2195,6 +2202,8 @@ finally:
     sys.argv = _orig_argv_v
     if _had_tok_v:
         os.environ["TELEGRAM_BOT_TOKEN"] = _orig_tok_v
+    else:
+        os.environ.pop("TELEGRAM_BOT_TOKEN", None)
 _disk_v3 = json.load(open(os.path.join(TMP, "bot-state.json"),
                           encoding="utf-8"))
 check("T16v3 genuine empty feed: main() exits 0, last_check advances",
@@ -2202,6 +2211,251 @@ check("T16v3 genuine empty feed: main() exits 0, last_check advances",
       and _disk_v3.get("last_check") not in (
           None, "2026-12-01T00:00:00Z"),
       f"code={_code_v3} last_check={_disk_v3.get('last_check')}")
+
+# (w) M1 (9 Dec 2026): a check that cannot deliver is a FATAL check
+# failure — missing token / no target chat / any failed intended send
+# lands in check_failures, exits nonzero, and does NOT advance
+# last_check (last_check_attempt still advances). A text fallback
+# that SUCCEEDS is not a failure. All hermetic: stubbed build_feed,
+# FakeAPI variants, no live fetches.
+_W_SRC = {"w-src": {"adapter": "generic",
+                    "list_url": "https://example.com/",
+                    "base": "https://example.com/",
+                    "channel_title": "W", "channel_link": "https://example.com/",
+                    "channel_desc": "W", "language": "en",
+                    "template": "default"}}
+_w_items = [
+    {"title": "Item One", "link": "https://example.com/item-one",
+     "guid": "item-1", "date": "2026-12-07", "views": "",
+     "short_desc": "one", "desc": "one", "image": ""},
+    {"title": "Item Two", "link": "https://example.com/item-two",
+     "guid": "item-2", "date": "2026-12-07", "views": "",
+     "short_desc": "two", "desc": "two", "image": ""},
+]
+_w_sentinel = "2026-12-01T00:00:00Z"
+
+
+def _disk_w():
+    return (json.load(open(os.path.join(TMP, "bot-state.json"),
+                           encoding="utf-8")),
+            json.load(open(os.path.join(TMP, "seen.json"),
+                           encoding="utf-8")))
+
+
+_orig_build_w = gf.build_feed
+
+
+def _build_w(key, out_path, sources=None):
+    return [dict(it) for it in _w_items] if key == "w-src" else []
+
+
+# w1: missing token (api None, target exists) -> fatal.
+_reset_state(sources=_W_SRC,
+             seen={"guids": [], "last_check": _w_sentinel},
+             state={"offset": 0, "allowed_chat_ids": [111],
+                    "last_check": _w_sentinel, "last_poll": None})
+gf.build_feed = _build_w
+try:
+    b_w1 = botmod.Bot(None, env={})
+    _posted_w1 = b_w1.check_and_post()
+finally:
+    gf.build_feed = _orig_build_w
+_disk_w1, _seen_w1 = _disk_w()
+check("T16w1 M1 missing token: fatal failure, last_check NOT advanced",
+      _posted_w1 == 0 and b_w1.check_failures == ["telegram-token"]
+      and _disk_w1.get("last_check") == _w_sentinel
+      and _disk_w1.get("last_check_attempt") not in (None, _w_sentinel)
+      and _seen_w1.get("guids", []) == [],
+      f"posted={_posted_w1} failures={b_w1.check_failures} "
+      f"last_check={_disk_w1.get('last_check')}")
+_reset_state(sources=_W_SRC,
+             seen={"guids": [], "last_check": _w_sentinel},
+             state={"offset": 0, "allowed_chat_ids": [111],
+                    "last_check": _w_sentinel, "last_poll": None})
+_orig_argv_w1 = sys.argv
+_had_tok_w1 = "TELEGRAM_BOT_TOKEN" in os.environ
+_orig_tok_w1 = os.environ.get("TELEGRAM_BOT_TOKEN")
+os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+gf.build_feed = _build_w
+sys.argv = ["bot.py", "--check"]
+try:
+    botmod.main()
+    _code_w1 = "no-exit"
+except SystemExit as _e_w1:
+    _code_w1 = _e_w1.code
+finally:
+    gf.build_feed = _orig_build_w
+    sys.argv = _orig_argv_w1
+    if _had_tok_w1:
+        os.environ["TELEGRAM_BOT_TOKEN"] = _orig_tok_w1
+    else:
+        os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+_disk_w1b, _seen_w1b = _disk_w()
+check("T16w1b M1 main() --check with no token exits 1, last_check kept",
+      _code_w1 == 1 and _disk_w1b.get("last_check") == _w_sentinel,
+      f"code={_code_w1} last_check={_disk_w1b.get('last_check')}")
+
+# w2: no target chat (api present, nobody to send to) -> fatal.
+_reset_state(sources=_W_SRC,
+             seen={"guids": [], "last_check": _w_sentinel},
+             state={"offset": 0, "allowed_chat_ids": [],
+                    "last_check": _w_sentinel, "last_poll": None})
+gf.build_feed = _build_w
+try:
+    api_w2 = FakeAPI()
+    b_w2 = botmod.Bot(api_w2, env={})
+    _posted_w2 = b_w2.check_and_post()
+finally:
+    gf.build_feed = _orig_build_w
+_disk_w2, _seen_w2 = _disk_w()
+check("T16w2 M1 no target chat: fatal failure, nothing sent, "
+      "last_check NOT advanced",
+      _posted_w2 == 0 and b_w2.check_failures == ["telegram-target"]
+      and api_w2.sent == []
+      and _disk_w2.get("last_check") == _w_sentinel
+      and _disk_w2.get("last_check_attempt") not in (None, _w_sentinel),
+      f"posted={_posted_w2} failures={b_w2.check_failures} "
+      f"sent={api_w2.sent}")
+_reset_state(sources=_W_SRC,
+             seen={"guids": [], "last_check": _w_sentinel},
+             state={"offset": 0, "allowed_chat_ids": [],
+                    "last_check": _w_sentinel, "last_poll": None})
+_orig_argv_w2 = sys.argv
+_had_tok_w2 = "TELEGRAM_BOT_TOKEN" in os.environ
+_orig_tok_w2 = os.environ.get("TELEGRAM_BOT_TOKEN")
+_had_chat_w2 = "TELEGRAM_CHAT_ID" in os.environ
+_orig_chat_w2 = os.environ.get("TELEGRAM_CHAT_ID")
+os.environ["TELEGRAM_BOT_TOKEN"] = "test-token"
+os.environ.pop("TELEGRAM_CHAT_ID", None)
+gf.build_feed = _build_w
+sys.argv = ["bot.py", "--check"]
+try:
+    botmod.main()
+    _code_w2 = "no-exit"
+except SystemExit as _e_w2:
+    _code_w2 = _e_w2.code
+finally:
+    gf.build_feed = _orig_build_w
+    sys.argv = _orig_argv_w2
+    if _had_tok_w2:
+        os.environ["TELEGRAM_BOT_TOKEN"] = _orig_tok_w2
+    else:
+        os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+    if _had_chat_w2:
+        os.environ["TELEGRAM_CHAT_ID"] = _orig_chat_w2
+    else:
+        os.environ.pop("TELEGRAM_CHAT_ID", None)
+_disk_w2b, _seen_w2b = _disk_w()
+check("T16w2b M1 main() --check with token but no target exits 1",
+      _code_w2 == 1 and _disk_w2b.get("last_check") == _w_sentinel,
+      f"code={_code_w2} last_check={_disk_w2b.get('last_check')}")
+
+# w3: one item's send fails on every route, the other succeeds.
+_reset_state(sources=_W_SRC,
+             seen={"guids": [], "last_check": _w_sentinel},
+             state={"offset": 0, "allowed_chat_ids": [111],
+                    "last_check": _w_sentinel, "last_poll": None})
+gf.build_feed = _build_w
+try:
+    api_w3 = _CrashOnItemAPI("Item Two")
+    b_w3 = botmod.Bot(api_w3, env={"TELEGRAM_CHAT_ID": "111"})
+    _posted_w3 = b_w3.check_and_post()
+finally:
+    gf.build_feed = _orig_build_w
+_disk_w3, _seen_w3 = _disk_w()
+_canon_w3 = {botmod.canonical_link(g) for g in _seen_w3.get("guids", [])}
+check("T16w3 M1 one send fails: failure recorded, last_check NOT "
+      "advanced, good item kept, failed item stays pending",
+      _posted_w3 == 1 and b_w3.check_failures == ["telegram"]
+      and _disk_w3.get("last_check") == _w_sentinel
+      and _disk_w3.get("last_check_attempt") not in (None, _w_sentinel)
+      and "https://example.com/item-one" in _canon_w3
+      and "https://example.com/item-two" not in _canon_w3
+      and _seen_w3.get("deliveries", {}).get(
+          "https://example.com/item-two") == {}
+      and len([s for s in api_w3.sent if s[0] == "message"]) == 1,
+      f"posted={_posted_w3} failures={b_w3.check_failures} "
+      f"sent={api_w3.sent}")
+_reset_state(sources=_W_SRC,
+             seen={"guids": [], "last_check": _w_sentinel},
+             state={"offset": 0, "allowed_chat_ids": [111],
+                    "last_check": _w_sentinel, "last_poll": None})
+_orig_api_w3 = botmod.BotAPI
+_orig_argv_w3 = sys.argv
+_had_tok_w3 = "TELEGRAM_BOT_TOKEN" in os.environ
+_orig_tok_w3 = os.environ.get("TELEGRAM_BOT_TOKEN")
+os.environ["TELEGRAM_BOT_TOKEN"] = "test-token"
+botmod.BotAPI = lambda token: _CrashOnItemAPI("Item Two")
+gf.build_feed = _build_w
+sys.argv = ["bot.py", "--check"]
+try:
+    botmod.main()
+    _code_w3 = "no-exit"
+except SystemExit as _e_w3:
+    _code_w3 = _e_w3.code
+finally:
+    gf.build_feed = _orig_build_w
+    botmod.BotAPI = _orig_api_w3
+    sys.argv = _orig_argv_w3
+    if _had_tok_w3:
+        os.environ["TELEGRAM_BOT_TOKEN"] = _orig_tok_w3
+    else:
+        os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+_disk_w3b, _seen_w3b = _disk_w()
+check("T16w3b M1 main() --check exits 1 when one send fails",
+      _code_w3 == 1 and _disk_w3b.get("last_check") == _w_sentinel,
+      f"code={_code_w3} last_check={_disk_w3b.get('last_check')}")
+
+# w4: both photo routes fail but the text send succeeds -> SUCCESS,
+# no failure recorded, last_check advances.
+_w_img_item = {"title": "Photo Item",
+               "link": "https://example.com/photo-one",
+               "guid": "photo-1", "date": "2026-12-07", "views": "",
+               "short_desc": "pic", "desc": "pic",
+               "image": "https://example.com/i.jpg"}
+_reset_state(sources=_W_SRC,
+             seen={"guids": [], "last_check": _w_sentinel},
+             state={"offset": 0, "allowed_chat_ids": [111],
+                    "last_check": _w_sentinel, "last_poll": None})
+_orig_build_w4 = gf.build_feed
+_orig_pbf_w4 = botmod.photo_bytes_for
+gf.build_feed = (lambda key, out_path, sources=None:
+                 [dict(_w_img_item)] if key == "w-src" else [])
+botmod.photo_bytes_for = lambda url, max_side=1280: b"\xff\xd8\xffFAKEJPEG"
+try:
+    api_w4 = _FailPhotoAPI()
+    b_w4 = botmod.Bot(api_w4, env={"TELEGRAM_CHAT_ID": "111"})
+    _posted_w4 = b_w4.check_and_post()
+finally:
+    gf.build_feed = _orig_build_w4
+    botmod.photo_bytes_for = _orig_pbf_w4
+_disk_w4, _seen_w4 = _disk_w()
+check("T16w4 M1 text fallback success: no failure, last_check advances",
+      _posted_w4 == 1 and b_w4.check_failures == []
+      and _disk_w4.get("last_check") not in (None, _w_sentinel)
+      and len(api_w4.sent) == 1 and api_w4.sent[0][0] == "message"
+      and "Photo Item" in api_w4.sent[0][2],
+      f"posted={_posted_w4} failures={b_w4.check_failures} "
+      f"last_check={_disk_w4.get('last_check')} sent={api_w4.sent}")
+
+# w5: missing token + genuinely empty feed is STILL fatal (the empty
+# feed success path must not bypass M1).
+_reset_state(sources=_W_SRC,
+             seen={"guids": [], "last_check": _w_sentinel},
+             state={"offset": 0, "allowed_chat_ids": [111],
+                    "last_check": _w_sentinel, "last_poll": None})
+gf.build_feed = lambda key, out_path, sources=None: []
+try:
+    b_w5 = botmod.Bot(None, env={})
+    _posted_w5 = b_w5.check_and_post()
+finally:
+    gf.build_feed = _orig_build_w
+_disk_w5, _seen_w5 = _disk_w()
+check("T16w5 M1 missing token + empty feed: still fatal, last_check kept",
+      _posted_w5 == 0 and b_w5.check_failures == ["telegram-token"]
+      and _disk_w5.get("last_check") == _w_sentinel,
+      f"posted={_posted_w5} failures={b_w5.check_failures} "
+      f"last_check={_disk_w5.get('last_check')}")
 
 botmod.PACE_SECONDS = 1.0  # restore
 

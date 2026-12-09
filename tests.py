@@ -87,6 +87,12 @@ Tests:
       undated dropped; the miraxd mirror entry is gone from
       sources.json; Cairo-boundary check (00:30 Cairo = 22:30 UTC
       the day before still counts as the Cairo day)
+  T19 choices UI (Phase A3): one persistent ReplyKeyboardMarkup button
+      "📋 الاختيارات" (CHOICES_KB) sent by /start and /preview;
+      tapping its text routes to the same menu as /menu; inline
+      buttons stay as the menu content; send_with_photo's optional
+      reply_markup never changes check-feeds posting (None = old
+      behaviour exactly)
 """
 import json
 import os
@@ -337,12 +343,22 @@ class FakeAPI:
         self.sent.append(("callback", callback_query_id, text))
         return {"ok": True}
 
-    def send_photo(self, chat_id, photo_url, caption):
-        self.sent.append(("photo", chat_id, photo_url, caption))
+    def send_photo(self, chat_id, photo_url, caption, reply_markup=None):
+        # reply_markup recorded only when present, mirroring send_message.
+        if reply_markup is None:
+            self.sent.append(("photo", chat_id, photo_url, caption))
+        else:
+            self.sent.append(("photo", chat_id, photo_url, caption,
+                              reply_markup))
         return {"ok": True}
 
-    def send_photo_file(self, chat_id, photo_bytes, caption):
-        self.sent.append(("photo_file", chat_id, photo_bytes, caption))
+    def send_photo_file(self, chat_id, photo_bytes, caption,
+                        reply_markup=None):
+        if reply_markup is None:
+            self.sent.append(("photo_file", chat_id, photo_bytes, caption))
+        else:
+            self.sent.append(("photo_file", chat_id, photo_bytes, caption,
+                              reply_markup))
         return {"ok": True}
 
 
@@ -3281,6 +3297,134 @@ check("T18f mirror source removed from sources.json",
       str(sorted(_t18_srcs)))
 # Restore the real Cairo clock (the suite froze it for T4–T16u).
 gf.cairo_today = _REAL_CAIRO_TODAY
+
+# ------------------------------------------------------------------ T19
+# زرار الاختيارات الدائم (Phase A3): CHOICES_KB بيتبعت في /start
+# وفي /preview، ونصه بيتوجّه لنفس قايمة /menu. الأزرار المضمّنة
+# بتفضل محتوى القايمة — مفيش حاجة اتشالت منها.
+# بذرة صريحة: اختبارات قبل كده صفّرت المصادر، و/preview محتاج عنصر.
+_reset_state(sources=json.load(
+    open(os.path.join(SRC, "sources.json"), encoding="utf-8")))
+shutil.copy(os.path.join(SRC, "comss-club.xml"),
+            os.path.join(TMP, "comss-club.xml"))
+_CKB = botmod.CHOICES_KB
+api19 = FakeAPI()
+b19 = botmod.Bot(api19, env={})
+b19.handle_message(111, "/start")
+check("T19a /start installs the persistent choices button + menu last",
+      any(len(s) == 4 and s[3] == _CKB for s in api19.sent
+          if s[0] == "message")
+      and set(_menu_data(_msgs(api19)[-1])) == MENU_ALL,
+      str([s[3] for s in api19.sent if len(s) == 4][:2]))
+b19.handle_message(111, "/preview")
+check("T19b /preview attaches CHOICES_KB to the preview photo",
+      api19.sent[-1][0] == "photo_file"
+      and len(api19.sent[-1]) == 5
+      and api19.sent[-1][4] == _CKB,
+      str(api19.sent[-1])[:120])
+# send_with_photo بكل مساراته مع reply_markup.
+api19b = FakeAPI()
+botmod.send_with_photo(api19b, 111, "", "نص بلا صورة",
+                       reply_markup=_CKB)
+check("T19c1 send_with_photo no-image route carries CHOICES_KB",
+      api19b.sent[-1] == ("message", 111, "نص بلا صورة", _CKB))
+botmod.send_with_photo(api19b, 111, "https://example.com/i.jpg", "كابشن",
+                       reply_markup=_CKB)
+check("T19c2 send_with_photo file-upload route carries CHOICES_KB",
+      api19b.sent[-1][0] == "photo_file"
+      and len(api19b.sent[-1]) == 5
+      and api19b.sent[-1][4] == _CKB)
+_orig_pbf19 = botmod.photo_bytes_for
+botmod.photo_bytes_for = lambda url, max_side=1280: None
+try:
+    botmod.send_with_photo(api19b, 111, "https://example.com/i.jpg",
+                           "كابشن", reply_markup=_CKB)
+finally:
+    botmod.photo_bytes_for = _orig_pbf19
+check("T19c3 send_with_photo URL route carries CHOICES_KB",
+      api19b.sent[-1] == ("photo", 111, "https://example.com/i.jpg",
+                          "كابشن", _CKB))
+# نص الزرار بيتوجّه لقايمة /menu، وبيكنسل أي حالة انتظار.
+b19._set_pending(111, "add")
+_n19_before = len(api19.sent)
+b19.handle_message(111, "📋 الاختيارات")
+check("T19d choices text opens the menu + clears pending",
+      set(_menu_data(_msgs(api19)[-1])) == MENU_ALL
+      and b19._pending(111) is None
+      and len(api19.sent) == _n19_before + 1)
+_n19b_before = len(api19.sent)
+b19.handle_message(222, "📋 الاختيارات")
+check("T19e choices text ignored for non-allowed chat",
+      len(api19.sent) == _n19b_before)
+# من غير reply_markup: نفس الشكل القديم بالظبط — إثبات إن النشر
+# بتاع check-feeds متأثّرش (post_item / send_with_photo من غير الوسيط
+# الجديد بيبعتوا زي الأول تماماً).
+api19c = FakeAPI()
+botmod.send_with_photo(api19c, 111, "", "نص عادي")
+botmod.send_with_photo(api19c, 111, "https://example.com/i.jpg", "كابشن")
+check("T19f no reply_markup = old shapes exactly (check-feeds safe)",
+      api19c.sent[0] == ("message", 111, "نص عادي")
+      and api19c.sent[1][0] == "photo_file"
+      and len(api19c.sent[1]) == 4
+      and api19c.sent[1][2][:3] == b"\xff\xd8\xff"
+      and api19c.sent[1][3] == "كابشن")
+_orig_pbf19f = botmod.photo_bytes_for
+botmod.photo_bytes_for = lambda url, max_side=1280: None
+try:
+    botmod.send_with_photo(api19c, 111, "https://example.com/i.jpg",
+                           "كابشن")
+finally:
+    botmod.photo_bytes_for = _orig_pbf19f
+check("T19g no reply_markup URL route = old 4-tuple shape",
+      api19c.sent[-1] == ("photo", 111, "https://example.com/i.jpg",
+                          "كابشن"))
+# الشكل الحقيقي على السلك: send_photo_file بيحط reply_markup كجزء
+# multipart JSON، وsend_photo بيحطه في JSON — ومن غيره مفيش أثر ليه.
+class _CapResp19:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def read(self):
+        return b'{"ok": true, "result": {}}'
+
+
+_cap19 = {}
+_orig_urlopen19 = botmod.urlopen
+
+
+def _fake_urlopen19(req, timeout=60):
+    _cap19["body"] = req.data
+    return _CapResp19()
+
+
+botmod.urlopen = _fake_urlopen19
+try:
+    _api19w = botmod.BotAPI("test-token")
+    _api19w.send_photo_file(111, b"\xff\xd8\xff", "cap",
+                            reply_markup=_CKB)
+    _body19 = _cap19["body"].decode("utf-8", "ignore")
+    _with19 = ('name="reply_markup"' in _body19
+               and '"keyboard"' in _body19
+               and "الاختيارات" in _body19
+               and 'name="photo"' in _body19)
+    _api19w.send_photo_file(111, b"\xff\xd8\xff", "cap")
+    _body19b = _cap19["body"].decode("utf-8", "ignore")
+    _without19 = "reply_markup" not in _body19b
+    _calls19 = []
+    _api19w.call = (lambda method, params:
+                    _calls19.append((method, params)) or {"ok": True})
+    _api19w.send_photo(111, "https://x/y.jpg", "cap",
+                       reply_markup=_CKB)
+    _json_with19 = (_calls19[-1][1].get("reply_markup") == _CKB)
+    _api19w.send_photo(111, "https://x/y.jpg", "cap")
+    _json_without19 = "reply_markup" not in _calls19[-1][1]
+finally:
+    botmod.urlopen = _orig_urlopen19
+check("T19h real BotAPI wire format: reply_markup sent iff given",
+      _with19 and _without19 and _json_with19 and _json_without19)
 
 botmod.PACE_SECONDS = 1.0  # restore
 

@@ -1106,6 +1106,29 @@ class Bot:
             for u in updates)
         print(f"poll: getUpdates offset={offset} fetched {len(updates)}"
               + (f": {fetched}" if fetched else ": (none)"))
+        # Gap detector: if the first fetched id is past the offset we
+        # sent, the ids in between were assigned to something this poll
+        # never saw. They are "unaccounted" — never "lost": this code
+        # cannot know whether another consumer acked them or Telegram
+        # never delivered them. get_updates sends no allowed_updates
+        # filter, so no update type is excluded on our side.
+        ids = [u.get("update_id") for u in updates
+               if u.get("update_id") is not None]
+        if ids and min(ids) > offset:
+            first = min(ids)
+            gap = first - offset
+            now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            run_id = os.environ.get("GITHUB_RUN_ID") or "local"
+            print(f"poll: GAP — {gap} unaccounted ids: offset={offset} "
+                  f"fetched={ids} first_fetched={first} "
+                  f"missing={offset}..{first - 1} run_id={run_id} "
+                  f"allowed_updates=none")
+            gaps = self.state.setdefault("update_gaps", [])
+            gaps.insert(0, {"missing": [offset, first - 1], "gap": gap,
+                            "first_fetched": first, "at": now,
+                            "run_id": run_id, "allowed_updates": None})
+            del gaps[20:]
+            self.save_state()
         n = 0
         for upd in updates:
             update_id = upd.get("update_id")

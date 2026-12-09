@@ -93,6 +93,20 @@ Tests:
       buttons stay as the menu content; send_with_photo's optional
       reply_markup never changes check-feeds posting (None = old
       behaviour exactly)
+  T20 long-poll loop, local-file state, answer-first (Phase B, PREPARE
+      ONLY — dormant, nothing invokes the loop yet): poll_loop() loops
+      getUpdates(timeout=30), handles each update via the same
+      _handle_update() as one-shot poll(), persists the offset after
+      every update, and stops after max_rounds; a failed fetch round
+      is logged + retried, never fatal; handle_callback answers FIRST
+      (already in place since 5fd2829 — proved here, not re-changed):
+      the answer is recorded before dispatch even when dispatch
+      raises, and an answer error never blocks dispatch; loop state
+      lives in a local file (BOT_STATE_FILE or bot-state.local.json)
+      and never touches the git-tracked bot-state.json, while the
+      default Bot still uses bot-state.json and one-shot poll() still
+      calls get_updates(offset) with no timeout; bot-poll.yml still
+      invokes --poll and never mentions --poll-loop
 """
 import json
 import os
@@ -3425,6 +3439,212 @@ finally:
     botmod.urlopen = _orig_urlopen19
 check("T19h real BotAPI wire format: reply_markup sent iff given",
       _with19 and _without19 and _json_with19 and _json_without19)
+
+# ------------------------------------------------------------------ T20
+# Phase B (PREPARE ONLY): long-poll loop + local-file state + answer-first.
+# (b) answer-first was already in place since 5fd2829 (answer before the
+# is_allowed gate and all dispatch, try/except) — proved here, not
+# re-changed. The loop is dormant: no workflow invokes it (T20g).
+
+# (أ) حلقة الـ long-poll: بتجيب بتايم أوت 30، بتتعامل مع كل تحديث
+# بنفس _handle_update() بتاع الـ poll الأحادي، وبتحفظ الـ offset بعد
+# كل تحديث، وبتقف بعد max_rounds — والـ state بيروح للملف المحلي بس.
+class _LoopAPI(FakeAPI):
+    def __init__(self, batches):
+        super().__init__()
+        self.batches = list(batches)
+        self.timeouts = []
+
+    def get_updates(self, offset, timeout=0):
+        self.timeouts.append(timeout)
+        if self.batches:
+            return self.batches.pop(0)
+        return []
+
+
+_loop_state20 = os.path.join(TMP, "loop-state.json")
+with open(_loop_state20, "w", encoding="utf-8") as fh:
+    json.dump({"offset": 7001, "allowed_chat_ids": [111],
+               "last_check": None, "last_poll": None}, fh)
+_tracked20_before = open(os.path.join(TMP, "bot-state.json"),
+                         "rb").read()
+api_loop = _LoopAPI([
+    [{"update_id": 7001,
+      "message": {"chat": {"id": 111}, "text": "/menu"}},
+     {"update_id": 7002, "callback_query": _cb("pc7002", "menu:status")}],
+    [],
+    [],
+])
+b_loop = botmod.Bot(api_loop, env={}, state_file=_loop_state20)
+n_loop = b_loop.poll_loop(max_rounds=3)
+_loop_disk = json.load(open(_loop_state20, encoding="utf-8"))
+_tracked20_after = open(os.path.join(TMP, "bot-state.json"),
+                        "rb").read()
+check("T20a loop handles batch then empties, timeout=30, exits",
+      n_loop == 2 and b_loop.state["offset"] == 7003
+      and api_loop.timeouts == [30, 30, 30]
+      and ("callback", "pc7002", None) in api_loop.sent
+      and any("القايمة الرئيسية" in s[2] for s in api_loop.sent
+              if s[0] == "message"))
+check("T20a2 loop offset persisted to the LOCAL file only",
+      _loop_disk.get("offset") == 7003
+      and _tracked20_before == _tracked20_after,
+      f"local={_loop_disk.get('offset')} tracked_unchanged="
+      f"{_tracked20_before == _tracked20_after}")
+
+# (ب) جولة جلب فاشلة: بتتسجّل وبتتعاد بعد 30 ثانية، مش بتقتل الحلقة.
+class _FlakyLoopAPI(FakeAPI):
+    def __init__(self):
+        super().__init__()
+        self.n = 0
+
+    def get_updates(self, offset, timeout=0):
+        self.n += 1
+        if self.n == 1:
+            raise RuntimeError("network down")
+        if self.n == 2:
+            return [{"update_id": 7101,
+                     "message": {"chat": {"id": 111}, "text": "/list"}}]
+        return []
+
+
+_loop_state20b = os.path.join(TMP, "loop-state-b.json")
+with open(_loop_state20b, "w", encoding="utf-8") as fh:
+    json.dump({"offset": 7101, "allowed_chat_ids": [111],
+               "last_check": None, "last_poll": None}, fh)
+api_flaky = _FlakyLoopAPI()
+b_flaky = botmod.Bot(api_flaky, env={}, state_file=_loop_state20b)
+_sleeps20 = []
+_orig_sleep20 = botmod.time.sleep
+botmod.time.sleep = lambda s: _sleeps20.append(s)
+try:
+    n_flaky = b_flaky.poll_loop(max_rounds=3)
+finally:
+    botmod.time.sleep = _orig_sleep20
+_loop_disk20b = json.load(open(_loop_state20b, encoding="utf-8"))
+check("T20b failed fetch round logged + retried after 30s, loop continues",
+      n_flaky == 1 and _sleeps20 == [30]
+      and _loop_disk20b.get("offset") == 7102
+      and any("comss-club" in s[2] for s in api_flaky.sent
+              if s[0] == "message"))
+
+# (ج) answer-first: الإجابة بتتسجّل قبل الـ dispatch حتى لو الـ dispatch
+# بيضرب — وغلط الإجابة نفسه مش بيمنع الـ dispatch.
+api_ord = FakeAPI()
+b_ord = botmod.Bot(api_ord, env={})
+b_ord.state["allowed_chat_ids"] = [111]
+_orig_list20 = b_ord.cmd_list
+
+
+def _raising_list20(chat_id):
+    api_ord.sent.append(("dispatch", chat_id))
+    raise ValueError("dispatch boom")
+
+
+b_ord.cmd_list = _raising_list20
+_raised20 = None
+try:
+    b_ord.handle_callback(_cb("c-ord", "menu:list"))
+except ValueError as e:
+    _raised20 = e
+finally:
+    b_ord.cmd_list = _orig_list20
+_cb_idx20 = api_ord.sent.index(("callback", "c-ord", None))
+_dp_idx20 = api_ord.sent.index(("dispatch", 111))
+check("T20c answer recorded BEFORE dispatch even when dispatch raises",
+      _raised20 is not None and _cb_idx20 < _dp_idx20)
+
+
+class _OldAnswerAPI(FakeAPI):
+    def answer_callback_query(self, callback_query_id, text=None):
+        raise RuntimeError("Bad Request: query is too old")
+
+
+api_old = _OldAnswerAPI()
+b_old = botmod.Bot(api_old, env={})
+b_old.state["allowed_chat_ids"] = [111]
+b_old.handle_callback(_cb("c-old", "menu:list"))
+check("T20d answer error does not block dispatch (list still sent)",
+      any(s[0] == "message" and "comss-club" in s[2]
+          for s in api_old.sent))
+
+# (د) الـ state backend: الافتراضي لسه bot-state.json بتاع الريبو،
+# والـ loop بيتحلّ لملف محلي (BOT_STATE_FILE أو bot-state.local.json)
+# والملف ده gitignored.
+b_def = botmod.Bot(FakeAPI(), env={})
+check("T20e1 default Bot state path is the repo bot-state.json",
+      b_def.state_file is None
+      and b_def._state_path() == os.path.join(botmod.BASE_DIR,
+                                              "bot-state.json"))
+check("T20e2 loop state resolves: env override wins, else local file",
+      botmod.resolve_loop_state_file(
+          {"BOT_STATE_FILE": "/tmp/x/state.json"}) == "/tmp/x/state.json"
+      and botmod.resolve_loop_state_file({}) == os.path.join(
+          botmod.BASE_DIR, "bot-state.local.json"))
+_gitignore20 = open(os.path.join(SRC, ".gitignore"),
+                    encoding="utf-8").read()
+check("T20e3 bot-state.local.json is gitignored",
+      "bot-state.local.json" in _gitignore20)
+
+# (هـ) الـ poll الأحادي لسه بينده get_updates(offset) من غير تايم أوت —
+# ستَب بمعامل واحد بس هيضرب TypeError لو اتبعت تايم أوت — والـ state
+# بتاع الـ loop-bot بيروح للملف المحلي، والـ default-bot بيكتب
+# bot-state.json زي قبل بالظبط.
+class _OneArgAPI(FakeAPI):
+    def __init__(self, first_id):
+        super().__init__()
+        self.first_id = first_id
+        self.seen_offsets = []
+
+    def get_updates(self, offset):
+        self.seen_offsets.append(offset)
+        return [{"update_id": self.first_id,
+                 "message": {"chat": {"id": 111}, "text": "/list"}}]
+
+
+_loop_state20c = os.path.join(TMP, "loop-state-c.json")
+with open(_loop_state20c, "w", encoding="utf-8") as fh:
+    json.dump({"offset": 7201, "allowed_chat_ids": [111],
+               "last_check": None, "last_poll": None}, fh)
+_tracked20c_before = open(os.path.join(TMP, "bot-state.json"),
+                          "rb").read()
+api_one_loop = _OneArgAPI(7201)
+b_one_loop = botmod.Bot(api_one_loop, env={},
+                        state_file=_loop_state20c)
+_type_err20 = None
+try:
+    n_one_loop = b_one_loop.poll()
+except TypeError as e:
+    _type_err20 = e
+    n_one_loop = -1
+_loop_disk20c = json.load(open(_loop_state20c, encoding="utf-8"))
+_tracked20c_after = open(os.path.join(TMP, "bot-state.json"),
+                         "rb").read()
+check("T20f1 one-shot poll on a loop Bot: no timeout passed, state local",
+      _type_err20 is None and n_one_loop == 1
+      and api_one_loop.seen_offsets == [7201]
+      and _loop_disk20c.get("offset") == 7202
+      and _tracked20c_before == _tracked20c_after)
+api_one_def = _OneArgAPI(7301)
+b_one_def = botmod.Bot(api_one_def, env={})
+b_one_def.state["offset"] = 7301
+b_one_def.state["allowed_chat_ids"] = [111]
+n_one_def = b_one_def.poll()
+_disk_def20 = json.load(open(os.path.join(TMP, "bot-state.json"),
+                             encoding="utf-8"))
+check("T20f2 default Bot one-shot poll still writes bot-state.json",
+      n_one_def == 1 and _disk_def20.get("offset") == 7302)
+
+# (و) السكون: مفيش حاجة بتنادي الـ loop — الـ workflow لسه --poll بس.
+_poll_yml20 = open(os.path.join(SRC, ".github/workflows/bot-poll.yml"),
+                   encoding="utf-8").read()
+_bot_src20 = open(os.path.join(SRC, "bot.py"), encoding="utf-8").read()
+check("T20g bot-poll.yml still runs one-shot --poll, never --poll-loop",
+      "python3 bot.py --poll" in _poll_yml20
+      and "--poll-loop" not in _poll_yml20)
+check("T20g2 poll_loop() has exactly one call site (--poll-loop in main)",
+      _bot_src20.count(".poll_loop()") == 1
+      and '"--poll-loop"' in _bot_src20)
 
 botmod.PACE_SECONDS = 1.0  # restore
 

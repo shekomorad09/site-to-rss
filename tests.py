@@ -1149,6 +1149,44 @@ check("T14l poll loop handles callback + text updates, offset advances",
               if s[0] == "message")
       and set(_menu_data(_msgs(api_cb)[-1])) == MENU_ALL)
 
+# (م) سطر لوج واحد لكل poll بيسجّل الـ offset المرسل ومعرّف/نوع كل
+# تحديث اتجاب — عشان "القايمة فاضية" تبان من "تحديث اتجاهل".
+import contextlib as _ctxlib
+import io as _io14m
+api_log = FakeAPI()
+api_log.updates = [
+    {"update_id": 9201, "callback_query": _cb("pl1", "menu:status")},
+    {"update_id": 9202, "message": {"chat": {"id": 111}, "text": "/menu"}},
+    {"update_id": 9203, "edited_message": {"chat": {"id": 111}}},
+]
+api_log.get_updates = lambda offset: api_log.updates
+b_log = botmod.Bot(api_log, env={})
+_off_log = b_log.state.get("offset", 0)
+_log_buf = _io14m.StringIO()
+with _ctxlib.redirect_stdout(_log_buf):
+    n_log = b_log.poll()
+_log_out = _log_buf.getvalue()
+check("T14m poll logs offset sent + each fetched update id/type",
+      n_log == 3 and b_log.state["offset"] == 9204
+      and f"offset={_off_log}" in _log_out
+      and "9201=callback_query" in _log_out
+      and "9202=message" in _log_out
+      and "9203=other" in _log_out,
+      _log_out.strip().splitlines()[0] if _log_out.strip() else "")
+api_empty = FakeAPI()
+api_empty.get_updates = lambda offset: []
+b_empty = botmod.Bot(api_empty, env={})
+_off_empty = b_empty.state.get("offset", 0)
+_empty_buf = _io14m.StringIO()
+with _ctxlib.redirect_stdout(_empty_buf):
+    n_empty = b_empty.poll()
+_empty_out = _empty_buf.getvalue()
+check("T14n empty poll logs offset sent + fetched 0",
+      n_empty == 0
+      and f"offset={_off_empty}" in _empty_out
+      and "fetched 0" in _empty_out,
+      _empty_out.strip().splitlines()[0] if _empty_out.strip() else "")
+
 # ------------------------------------------------------------------ T15
 # إصلاحات حادثة 8 ديسمبر 2026 (تشغيل 48024284390 ضيّع الدفع بسبب
 # rebase conflict على bot-state.json، فالعنصران اللي اتبعتوا ما

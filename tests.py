@@ -52,7 +52,9 @@ Tests:
       and consumed by the next text message; /cancel and any other
       command clear pending; 🔧 adapter request records url + photo
       file_id in adapter-requests.json; unknown callback answered
-      safely; poll loop handles callback_query + photo updates
+      safely; poll loop handles callback_query + photo updates;
+      gap logger (T14o): min fetched id past offset logs
+      "poll: GAP — N unaccounted ids" + records update_gaps (last 20)
   T15 fixes for the 8 Dec 2026 incident (run 48024284390 lost its
       push to a rebase conflict on bot-state.json, so 2 posted items
       were never marked seen): poll() survives one failing update
@@ -1186,6 +1188,111 @@ check("T14n empty poll logs offset sent + fetched 0",
       and f"offset={_off_empty}" in _empty_out
       and "fetched 0" in _empty_out,
       _empty_out.strip().splitlines()[0] if _empty_out.strip() else "")
+
+# (س) مسجّل الفجوات: أول معرّف اتجاب أبعد من الـ offset المرسل يعني
+# معرّفات "غير محسوبة" بينهما — بتتسجّل في bot-state.json تحت
+# update_gaps (آخر 20) وبتتطبع كسطر poll: GAP. "غير محسوبة" مش "ضايعة".
+_os_gap = os.environ.get("GITHUB_RUN_ID")
+os.environ["GITHUB_RUN_ID"] = "test-run-1"
+try:
+    api_gap = FakeAPI()
+    api_gap.updates = [
+        {"update_id": 1003,
+         "message": {"chat": {"id": 111}, "text": "/menu"}},
+        {"update_id": 1004,
+         "message": {"chat": {"id": 111}, "text": "/list"}},
+    ]
+    api_gap.get_updates = lambda offset: api_gap.updates
+    b_gap = botmod.Bot(api_gap, env={})
+    b_gap.state["offset"] = 1000
+    b_gap.state.pop("update_gaps", None)
+    _gap_buf = _io14m.StringIO()
+    with _ctxlib.redirect_stdout(_gap_buf):
+        n_gap = b_gap.poll()
+    _gap_out = _gap_buf.getvalue()
+    _gap_entry = (b_gap.state.get("update_gaps") or [{}])[0]
+    check("T14o1 gap detected: GAP logged + update_gaps entry recorded",
+          n_gap == 2 and b_gap.state["offset"] == 1005
+          and "poll: GAP" in _gap_out
+          and "3 unaccounted" in _gap_out
+          and "offset=1000" in _gap_out
+          and "missing=1000..1002" in _gap_out
+          and "run_id=test-run-1" in _gap_out
+          and "allowed_updates=none" in _gap_out
+          and _gap_entry.get("missing") == [1000, 1002]
+          and _gap_entry.get("gap") == 3
+          and _gap_entry.get("first_fetched") == 1003
+          and _gap_entry.get("run_id") == "test-run-1"
+          and _gap_entry.get("allowed_updates") is None
+          and "at" in _gap_entry,
+          _gap_out.strip().splitlines()[1]
+          if len(_gap_out.strip().splitlines()) > 1 else _gap_out)
+
+    # لا فجوة: أول معرّف == الـ offset بالظبط — مفيش سطر GAP ولا إدخال جديد.
+    api_nogap = FakeAPI()
+    api_nogap.updates = [
+        {"update_id": 2000,
+         "message": {"chat": {"id": 111}, "text": "/menu"}},
+        {"update_id": 2001,
+         "message": {"chat": {"id": 111}, "text": "/list"}},
+    ]
+    api_nogap.get_updates = lambda offset: api_nogap.updates
+    b_nogap = botmod.Bot(api_nogap, env={})
+    b_nogap.state["offset"] = 2000
+    b_nogap.state.pop("update_gaps", None)
+    _nogap_buf = _io14m.StringIO()
+    with _ctxlib.redirect_stdout(_nogap_buf):
+        n_nogap = b_nogap.poll()
+    _nogap_out = _nogap_buf.getvalue()
+    check("T14o2 consecutive ids: no GAP line, no update_gaps entry",
+          n_nogap == 2 and b_nogap.state["offset"] == 2002
+          and "GAP" not in _nogap_out
+          and not b_nogap.state.get("update_gaps"),
+          _nogap_out.strip().splitlines()[0]
+          if _nogap_out.strip() else "")
+
+    # جلب فاضي: مفيش تحديثات أصلاً — مفيش فجوة ولا إدخال.
+    api_gap0 = FakeAPI()
+    api_gap0.get_updates = lambda offset: []
+    b_gap0 = botmod.Bot(api_gap0, env={})
+    b_gap0.state["offset"] = 3000
+    b_gap0.state.pop("update_gaps", None)
+    _gap0_buf = _io14m.StringIO()
+    with _ctxlib.redirect_stdout(_gap0_buf):
+        n_gap0 = b_gap0.poll()
+    _gap0_out = _gap0_buf.getvalue()
+    check("T14o3 empty fetch: no GAP line, no update_gaps entry",
+          n_gap0 == 0 and "GAP" not in _gap0_out
+          and not b_gap0.state.get("update_gaps"),
+          _gap0_out.strip().splitlines()[0]
+          if _gap0_out.strip() else "")
+
+    # آخر 20 إدخال بس: 20 إدخال قديم + فجوة جديدة = 20، والأحدث أول واحد.
+    api_cap = FakeAPI()
+    api_cap.updates = [
+        {"update_id": 5001,
+         "message": {"chat": {"id": 111}, "text": "/menu"}},
+    ]
+    api_cap.get_updates = lambda offset: api_cap.updates
+    b_cap = botmod.Bot(api_cap, env={})
+    b_cap.state["offset"] = 5000
+    b_cap.state["update_gaps"] = [
+        {"missing": [i, i], "gap": 1, "first_fetched": i + 1,
+         "at": "2026-12-09T00:00:00Z", "run_id": "old",
+         "allowed_updates": None} for i in range(20)]
+    _cap_buf = _io14m.StringIO()
+    with _ctxlib.redirect_stdout(_cap_buf):
+        b_cap.poll()
+    _cap_gaps = b_cap.state.get("update_gaps", [])
+    check("T14o4 update_gaps keeps last 20, newest first",
+          len(_cap_gaps) == 20
+          and _cap_gaps[0].get("missing") == [5000, 5000]
+          and _cap_gaps[-1].get("missing") == [18, 18])
+finally:
+    if _os_gap is None:
+        os.environ.pop("GITHUB_RUN_ID", None)
+    else:
+        os.environ["GITHUB_RUN_ID"] = _os_gap
 
 # ------------------------------------------------------------------ T15
 # إصلاحات حادثة 8 ديسمبر 2026 (تشغيل 48024284390 ضيّع الدفع بسبب

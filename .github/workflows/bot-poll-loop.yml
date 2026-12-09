@@ -1,0 +1,86 @@
+name: Telegram bot poll loop (6h chain)
+
+# Chained long-poll loop (9 Dec 2026). DORMANT until cutover: the only
+# trigger is workflow_dispatch (manual or self-chain) — no schedule, no
+# push — so nothing runs this workflow on its own. bot-poll.yml stays
+# the only live poller until cutover replaces it (only after the 20:20
+# EET evening tests complete AND Sherif confirms).
+#
+# How it works: one run loops getUpdates(timeout=30) for up to
+# max_minutes (default 330 = 5.5h; the job timeout is 360 = 6h), the
+# offset is seeded from bot-state.json at start and synced back into
+# it every 15 min + on exit (git commit via push-state.sh), then the
+# run dispatches its successor with `gh workflow run` (workflow_dispatch
+# is one of the two event types a GITHUB_TOKEN is allowed to create;
+# the offset-commit pushes trigger nothing). Exactly one poller at a
+# time: concurrency group bot-poll-loop (cancel-in-progress: false) +
+# the chain step skips dispatch while another run is pending.
+#
+# Trial mode (mode=trial): the loop talks to a local stub Telegram
+# server with a dummy token and NO state is pushed — mechanics only.
+# Real-token proof happens ONLY at cutover, never in a trial.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "live = real token; trial = local stub server, no state push, no real Telegram"
+        required: false
+        default: "live"
+        type: choice
+        options:
+          - live
+          - trial
+      max_minutes:
+        description: "Loop wall-clock bound in minutes (job timeout is 360)"
+        required: false
+        default: "330"
+      chain_budget:
+        description: "Further runs this run may chain (-1 = unlimited, 0 = do not chain)"
+        required: false
+        default: "-1"
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: bot-poll-loop
+  cancel-in-progress: false
+
+jobs:
+  poll-loop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install image tools
+        run: pip install Pillow
+      - name: Run poll loop (up to max_minutes, periodic state sync)
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          ALLOWED_CHAT_IDS: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          bash .github/scripts/run-poll-loop.sh \
+            "${{ inputs.max_minutes }}" "${{ inputs.mode }}"
+      - name: Commit loop state (final sync)
+        if: always()
+        env:
+          LOOP_TRIAL: ${{ inputs.mode == 'trial' && '1' || '0' }}
+        run: |
+          bash .github/scripts/sync-loop-state.sh \
+            "Loop state: $(date -u +%Y-%m-%dT%H:%M)"
+      - name: Chain next run
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          bash .github/scripts/chain-poll-loop.sh bot-poll-loop.yml \
+            "${{ github.repository }}" "${{ github.run_id }}" \
+            "${{ inputs.mode }}" "${{ inputs.max_minutes }}" \
+            "${{ inputs.chain_budget }}"

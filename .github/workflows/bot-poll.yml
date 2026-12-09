@@ -61,37 +61,3 @@ jobs:
         # بيفشّل التشغيل بصوت عالي بدل ما يسكّت على ضياع الدفع.
         run: |
           bash .github/scripts/push-state.sh "Bot poll: $(date -u +%Y-%m-%dT%H:%M)"
-      - name: Chain next poll
-        if: always()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # سلسلة ذاتية: كل تشغيل يطلق التشغيل التالي بعد ~4 دقائق، فالبوت
-          # يبقى شغال حتى لو جدولة GitHub (cron) لم تُطلق. التشغيل المُطلق
-          # ينتظر في نفس concurrency group حتى ينتهي التشغيل الحالي، فلا
-          # جمود: النوم محدود (240 ثانية) والتشغيل الحالي يخرج بعدها.
-          # تشغيل واحد فقط في كل مرة: إن كان هناك تشغيل آخر غير مكتمل
-          # (مثلاً من cron)، نتركه هو يكمل السلسلة ولا نطلق تشغيلاً إضافياً.
-          sleep 240
-          PENDING=$(gh api "repos/${{ github.repository }}/actions/workflows/bot-poll.yml/runs?per_page=10" --jq "[.workflow_runs[] | select(.status != \"completed\" and .id != ${{ github.run_id }})] | length" 2>/dev/null || echo "unknown")
-          case "$PENDING" in
-            ""|unknown)
-              echo "::warning::Could not list pending runs, dispatching anyway."
-              ;;
-            0)
-              ;;
-            *)
-              echo "Another bot-poll run is already pending ($PENDING), skipping self-dispatch."
-              exit 0
-              ;;
-          esac
-          for attempt in 1 2 3; do
-            if gh workflow run bot-poll.yml --ref main --repo "${{ github.repository }}"; then
-              echo "Dispatched next bot-poll run (attempt $attempt)."
-              exit 0
-            fi
-            echo "::warning::Self-dispatch attempt $attempt failed, retrying in 20s."
-            sleep 20
-          done
-          echo "::error::Self-dispatch failed after 3 attempts; chain is broken until cron or manual dispatch."
-          exit 1

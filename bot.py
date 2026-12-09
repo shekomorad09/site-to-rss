@@ -1080,13 +1080,32 @@ class Bot:
         else:
             self.reply(chat_id, "أمر مش معروف — اكتب /help.")
 
+    # -- update dispatch ---------------------------------------------
+    @staticmethod
+    def _update_kind(upd):
+        # Log-only classification for the per-poll fetch line: which
+        # top-level update type Telegram delivered.
+        if "callback_query" in upd:
+            return "callback_query"
+        if "message" in upd:
+            return "message"
+        return "other"
+
     # -- modes --------------------------------------------------------
     def poll(self):
         if self.api is None:
             print("TELEGRAM_BOT_TOKEN not set — poll skipped")
             return 0
         self.poll_failures = 0
-        updates = self.api.get_updates(self.state.get("offset", 0))
+        offset = self.state.get("offset", 0)
+        updates = self.api.get_updates(offset)
+        # One line per poll: the offset sent + every fetched update's
+        # id/type, so "empty queue" vs "ignored update" is a log read.
+        fetched = ", ".join(
+            f"{u.get('update_id')}={self._update_kind(u)}"
+            for u in updates)
+        print(f"poll: getUpdates offset={offset} fetched {len(updates)}"
+              + (f": {fetched}" if fetched else ": (none)"))
         n = 0
         for upd in updates:
             update_id = upd.get("update_id")

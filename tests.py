@@ -118,6 +118,37 @@ def check(name, ok, detail=""):
     print(f"{'PASS' if ok else 'FAIL'}  {name}  {detail}")
 
 
+# Hermetic COMSS routing, installed BEFORE T2 (T17h): the COMSS list
+# page comes from the saved fixture (comss-club-dec.html); every other
+# comss.ru URL (article pages) fails fast instead of hitting the
+# network — the enrichers already treat that as "keep the list-page
+# data". Installed here because T2 regenerates the feed before the
+# example.com fake_fetch below is defined; that later fake_fetch
+# chains to this wrapper through real_fetch, so the routing holds for
+# the whole suite. Nothing in the suite may depend on the live site.
+_COMSS_LIST_URL = json.load(
+    open(os.path.join(TMP, "sources.json"), encoding="utf-8")
+)["comss-club"]["list_url"]
+_COMSS_FIXTURE_HTML = open(
+    os.path.join(TMP, "comss-club-dec.html"), "rb").read()
+_real_fetch0 = gf.fetch
+
+
+def _hermetic_fetch(url, timeout=30):
+    if "comss.ru" in url:
+        if url == _COMSS_LIST_URL:
+            return _COMSS_FIXTURE_HTML
+        raise URLError("hermetic: no network for article pages")
+    return _real_fetch0(url, timeout)
+
+
+gf.fetch = _hermetic_fetch
+# Hermetic HEAD (T17h): enclosure lengths come from a live CDN HEAD
+# in production; in tests they are a fixed stub (T2 normalises the
+# length away anyway) so no test waits on the network.
+gf.head_info = lambda url, timeout=15: ("1234", "image/jpeg")
+
+
 # ------------------------------------------------------------------ T1
 try:
     py_compile.compile(os.path.join(TMP, "generate_feed.py"), doraise=True)
@@ -133,6 +164,16 @@ sources = gf.load_sources(os.path.join(TMP, "sources.json"))
 regen_path = os.path.join(TMP, "comss-regen.xml")
 items = gf.build_feed("comss-club", regen_path, sources)
 regen = open(regen_path, encoding="utf-8").read()
+# Hermetic oracle (T17h): the SAVED list-page fixture, parsed with the
+# same parser build_feed uses — not the shipped comss-club.xml. The
+# two saved fixtures were captured at different times and disagree on
+# item order (the XML starts with Power Automate, the HTML with Wise
+# Care 365), so byte-identity against the XML is a live property, not
+# a hermetic one; what the hermetic test proves is that regen from the
+# fixture reproduces the fixture's own 15 items, in order, as valid XML.
+fixture_html = open(os.path.join(TMP, "comss-club-dec.html"),
+                    encoding="cp1251").read()
+fixture_items = gf.parse_comss_list(fixture_html, "https://www.comss.ru/")
 
 
 def strip_builddate(xml):
@@ -147,21 +188,24 @@ def strip_builddate(xml):
 
 
 check("T2a regen 15 items", len(items) == 15, f"got {len(items)}")
-check("T2b regen XML identical except lastBuildDate",
-      strip_builddate(regen) == strip_builddate(orig))
-t_orig = [i.findtext("title") for i in
-          ET.parse(os.path.join(TMP, "comss-club.xml")).getroot()
-          .find("channel").findall("item")]
+check("T2b regen XML valid, 15 items, same titles/links as the HTML fixture",
+      ET.fromstring(regen) is not None
+      and len(ET.parse(regen_path).getroot().find("channel")
+              .findall("item")) == 15
+      and [i["title"] for i in items]
+      == [i["title"] for i in fixture_items]
+      and [i["link"] for i in items]
+      == [i["link"] for i in fixture_items],
+      f"first: {items[0]['title'][:40] if items else '-'}")
+t_orig = [i["title"] for i in fixture_items]
 t_regen = [i.findtext("title") for i in
            ET.parse(regen_path).getroot().find("channel").findall("item")]
-check("T2c same titles in order", t_orig == t_regen,
+check("T2c same titles in order as the HTML fixture", t_orig == t_regen,
       f"first: {t_regen[0][:40] if t_regen else '-'}")
-l_orig = [i.findtext("link") for i in
-          ET.parse(os.path.join(TMP, "comss-club.xml")).getroot()
-          .find("channel").findall("item")]
+l_orig = [i["link"] for i in fixture_items]
 l_regen = [i.findtext("link") for i in
            ET.parse(regen_path).getroot().find("channel").findall("item")]
-check("T2d same links in order", l_orig == l_regen)
+check("T2d same links in order as the HTML fixture", l_orig == l_regen)
 
 # ------------------------------------------------------------------ T3
 html = open(os.path.join(TMP, "comss-club-dec.html"),
@@ -264,6 +308,16 @@ class FakeAPI:
 
 
 real_fetch = gf.fetch
+# Hermetic fetch (T17h): the COMSS list page comes from the saved
+# fixture (comss-club-dec.html); every other comss.ru URL (article
+# pages) fails fast instead of hitting the network — the enrichers
+# already treat that as "keep the list-page data". Nothing in the
+# suite may depend on the live site at run time.
+_COMSS_LIST_URL = json.load(
+    open(os.path.join(TMP, "sources.json"), encoding="utf-8")
+)["comss-club"]["list_url"]
+_COMSS_FIXTURE_HTML = open(
+    os.path.join(TMP, "comss-club-dec.html"), "rb").read()
 
 
 def fake_fetch(url, timeout=30):
@@ -275,10 +329,31 @@ def fake_fetch(url, timeout=30):
         return rss_sample.encode("utf-8")
     if "news.example.com" in url:
         return ARTICLE_HTML
+    if "comss.ru" in url:
+        if url == _COMSS_LIST_URL:
+            return _COMSS_FIXTURE_HTML
+        raise URLError("hermetic: no network for article pages")
     return real_fetch(url, timeout)
 
 
 gf.fetch = fake_fetch
+# Hermetic HEAD (T17h): enclosure lengths come from a live CDN HEAD
+# in production; in tests they are a fixed stub (T2 normalises the
+# length away anyway) so no test waits on the network.
+gf.head_info = lambda url, timeout=15: ("1234", "image/jpeg")
+# Hermetic cover photo (T17h): the bot downloads cover images in
+# production; in tests every download returns one locally generated
+# JPEG, so /preview and check_and_post never touch the network.
+# Tests that exercise the REAL downloader (T8a/T8b, T15b) call
+# _REAL_PBF directly.
+from PIL import Image as _PILImage
+from io import BytesIO as _PILBytesIO
+_hermetic_buf = _PILBytesIO()
+_PILImage.new("RGB", (64, 64), "red").save(
+    _hermetic_buf, "JPEG", quality=85)
+_HERMETIC_JPEG = _hermetic_buf.getvalue()
+_REAL_PBF = botmod.photo_bytes_for
+botmod.photo_bytes_for = lambda url, max_side=1280: _HERMETIC_JPEG
 
 api = FakeAPI()
 b = botmod.Bot(api, env={})
@@ -423,22 +498,25 @@ json.dump({"comss-club": _tmp_srcs["comss-club"]},
           ensure_ascii=False, indent=2, sort_keys=True)
 api2 = FakeAPI()
 b2 = botmod.Bot(api2, env={"TELEGRAM_CHAT_ID": "111"})
-# seen محدد صراحة من الفيكسچر: كل الروابط ما عدا الأول (الأحدث) —
-# مينفعش نفترض محتوى الملف، لأن /add في T5/T10 بيسيّد عناصر جديدة.
+# seen محدد صراحة من فيكسچر الـ HTML (T2): كل الروابط ما عدا الأول
+# (الأحدث) — مينفعش نفترض محتوى الملف، لأن /add في T5/T10 بيسيّد
+# عناصر جديدة. لازم تكون روابط الـ HTML مش الـ XML، لأن التجديد
+# الـ hermetic بيبني من الـ HTML — لو البذرة من الـ XML، الاتحاد
+# بين المجموعتين (روابط مختلفة) بيكبّر العدد عن 15.
 # الفحص دلوقتي بيبعت الـ 15 كلهم رغم إن 14 متسجلة (seen سجل فقط).
-fixture_guids = [i.findtext("link") for i in
-                 ET.parse(os.path.join(TMP, "comss-club.xml")).getroot()
-                 .find("channel").findall("item")]
+fixture_guids = [i["link"] for i in fixture_items]
 b2.seen["guids"] = fixture_guids[1:]
 botmod.save_json("seen.json", b2.seen)
 posted = b2.check_and_post()
 check("T7a check posts all 15 current items despite 14 recorded",
       posted == 15, f"posted={posted}")
 photos = [s for s in api2.sent if s[0] == "photo_file"]
+# The newest title here comes from the HTML fixture (T2's oracle),
+# not the shipped XML — hermetic regen follows the fixture's order.
 check("T7b all 15 posted via uploaded photo file (JPEG, with title)",
       len(photos) == 15 and all(p[2][:3] == b"\xff\xd8\xff"
                                 for p in photos)
-      and any(newest_title in p[3] for p in photos),
+      and any(fixture_items[0]["title"] in p[3] for p in photos),
       f"photos={len(photos)}")
 seen_after = json.load(open(os.path.join(TMP, "seen.json"),
                             encoding="utf-8"))["guids"]
@@ -449,18 +527,27 @@ check("T7d second check re-posts all 15", posted2 == 15,
       f"posted={posted2}")
 
 # ------------------------------------------------------------------ T8
+# Hermetic (T17h): the REAL downloader (_REAL_PBF — the suite stubs
+# photo_bytes_for elsewhere) is exercised against a locally generated
+# 2000x1500 JPEG served as a data: URL, so no CDN fetch is needed.
+# The download+convert path is identical: urlopen reads the bytes,
+# PIL re-encodes and shrinks to <=1280.
 from io import BytesIO as _BytesIO
-cover = ("https://cdn.comss.ru/img/112026/"
-         "2026-11-29-wise-care-365-pro-cover.jpg?class=cover")
-data = botmod.photo_bytes_for(cover)
+import base64 as _base64
+from PIL import Image as _Image
+_big_buf = _BytesIO()
+_Image.new("RGB", (2000, 1500), "blue").save(
+    _big_buf, "JPEG", quality=90)
+cover = ("data:image/jpeg;base64,"
+         + _base64.b64encode(_big_buf.getvalue()).decode("ascii"))
+data = _REAL_PBF(cover)
 ok = data is not None and data[:3] == b"\xff\xd8\xff"
 if ok:
-    from PIL import Image as _Image
     ok = max(_Image.open(_BytesIO(data)).size) <= 1280
 check("T8a photo_bytes_for downloads + converts cover to JPEG <=1280",
       ok, f"bytes={len(data) if data else 0}")
 check("T8b photo_bytes_for returns None for an unreachable URL",
-      botmod.photo_bytes_for("https://nonexistent.invalid/x.jpg") is None)
+      _REAL_PBF("https://nonexistent.invalid/x.jpg") is None)
 
 # ------------------------------------------------------------------ T11
 import maintenance as maint  # noqa: E402
@@ -865,9 +952,14 @@ check("T14c1 menu:list routes to /list + callback answered",
       "المصادر" in last_reply()
       and ("callback", "c-list", None) in api.sent)
 b.handle_callback(_cb("c-prev", "menu:preview"))
+# T7's hermetic regen rewrote TMP/comss-club.xml from the HTML
+# fixture, so the newest item is the regen's first item — read it
+# fresh instead of the shipped-XML title (newest_title).
+_t14_title = (ET.parse(os.path.join(TMP, "comss-club.xml")).getroot()
+              .find("channel").findall("item")[0].findtext("title"))
 check("T14c2 menu:preview sends newest item as photo",
       api.sent[-1][0] == "photo_file"
-      and newest_title in api.sent[-1][3])
+      and _t14_title in api.sent[-1][3])
 b.handle_callback(_cb("c-status", "menu:status"))
 check("T14c3 menu:status routes to /status",
       "المصادر" in last_reply() and "الفحص الجاي" in last_reply())
@@ -1101,14 +1193,14 @@ def _flaky_urlopen(req, timeout=30):
 
 _orig_urlopen = botmod.urlopen
 botmod.urlopen = _flaky_urlopen
-_data = botmod.photo_bytes_for("https://cdn.example.com/cover.jpg")
+_data = _REAL_PBF("https://cdn.example.com/cover.jpg")
 botmod.urlopen = _orig_urlopen
 check("T15b1 photo_bytes_for retries a reset connection (3rd try works)",
       _data is not None and _data[:3] == b"\xff\xd8\xff"
       and _calls["n"] == 3, f"calls={_calls['n']}")
 _big = _FakeResp(b"x", length=99999999)
 botmod.urlopen = lambda req, timeout=30: _big
-_data2 = botmod.photo_bytes_for("https://cdn.example.com/big.jpg")
+_data2 = _REAL_PBF("https://cdn.example.com/big.jpg")
 botmod.urlopen = _orig_urlopen
 check("T15b2 photo_bytes_for refuses >10MB before reading the body",
       _data2 is None and not _big.read_called)
@@ -1278,8 +1370,20 @@ check("T15g2 check-feeds has 06:00 + 08:30 + 18:00 UTC crons",
       set(_crons) == {"0 6 * * *", "30 8 * * *", "0 18 * * *"},
       str(_crons))
 _bp_raw = _wf["bot-poll.yml"][1]
-check("T15g3 bot-poll dispatches the 08:30 window with marker -08",
-      "08:3[0-9]|08:4[0-4])" in _bp_raw and ")-08\"" in _bp_raw)
+_window_sh = open(os.path.join(SRC, ".github", "scripts", "window.sh"),
+                  encoding="utf-8").read()
+# T15g3 (محدَّث — المنطق اتنقل من YAML لسكربت): نوافذ الفحص التلاتة
+# و مفاتيحها (-06/-08/-18) معرّفة في window.sh، وخطوة الإرسال في
+# bot-poll.yml بتنادي dispatch-check.sh (اللي بيستخدم window.sh).
+# السلوك نفسه بيتختبر تنفيذياً في T17، مش بنص ثابت.
+check("T15g3 windows 06:00/08:30/18:00 map to -06/-08/-18 in window.sh, bot-poll calls dispatch-check.sh",
+      "06:0[0-9] | 06:1[0-4]" in _window_sh
+      and "08:3[0-9] | 08:4[0-4]" in _window_sh
+      and "18:0[0-9] | 18:1[0-4]" in _window_sh
+      and '"-06"' in _window_sh and '"-08"' in _window_sh
+      and '"-18"' in _window_sh
+      and "dispatch-check.sh" in _bp_raw
+      and "last-check-dispatch" not in _bp_raw)
 check("T15g4 every Commit step: if always() + push-state.sh, no skip",
       all(_commit_step(d, j).get("if") == "always()"
           and "push-state.sh" in _commit_step(d, j).get("run", "")
@@ -2456,6 +2560,467 @@ check("T16w5 M1 missing token + empty feed: still fatal, last_check kept",
       and _disk_w5.get("last_check") == _w_sentinel,
       f"posted={_posted_w5} failures={b_w5.check_failures} "
       f"last_check={_disk_w5.get('last_check')}")
+
+# ------------------------------------------------------------------ T17
+# Behavioral tests for the fix round (Claude fixes #2-#6): the
+# production scripts under .github/scripts, run for real with stubbed
+# `date` / `gh` / `curl` — never the YAML text, never the live API.
+import subprocess as _sp
+import calendar as _calendar
+
+_STUBBIN = os.path.join(TMP, "stubbin")
+os.makedirs(_STUBBIN, exist_ok=True)
+
+
+def _write_exec(name, text):
+    p = os.path.join(_STUBBIN, name)
+    open(p, "w", encoding="utf-8").write(text)
+    os.chmod(p, 0o755)
+    return p
+
+
+# Fake `date`: a fixed UTC clock. -d invocations delegate to the real
+# date (epoch -> calendar date conversion); anything else delegates too.
+_write_exec("date", """#!/usr/bin/env bash
+case "$*" in
+  *-d*) exec /bin/date "$@" ;;
+esac
+for a in "$@"; do
+  case "$a" in
+    +%Y-%m-%d) echo "${FAKE_DATE:-2026-12-09}"; exit 0 ;;
+    +%H:%M) echo "${FAKE_TIME:-08:35}"; exit 0 ;;
+    +%s) echo "${FAKE_EPOCH:-1765264500}"; exit 0 ;;
+  esac
+done
+exec /bin/date "$@"
+""")
+
+# Fake `gh`: `run list` prints a canned runs JSON file; `workflow run`
+# fails the first $STUB_GH_FAIL_FIRST calls (stderr included, so tests
+# can assert it is logged verbatim) and logs every invocation.
+_write_exec("gh", """#!/usr/bin/env bash
+echo "gh $*" >> "${STUB_GH_LOG:-/tmp/t17-gh.log}"
+if [ "$1" = "run" ] && [ "$2" = "list" ]; then
+  if [ "${STUB_GH_LIST_FAIL:-0}" = "1" ]; then
+    echo "fake gh: list failed (stub)" >&2
+    exit 1
+  fi
+  cat "${STUB_GH_RUNS_FILE:-/dev/null}"
+  exit 0
+fi
+if [ "$1" = "workflow" ] && [ "$2" = "run" ]; then
+  n=0
+  [ -f "${STUB_GH_COUNT_FILE:-/dev/null}" ] \\
+    && n="$(cat "${STUB_GH_COUNT_FILE}")"
+  n=$((n + 1))
+  echo "$n" > "${STUB_GH_COUNT_FILE}"
+  if [ "$n" -le "${STUB_GH_FAIL_FIRST:-0}" ]; then
+    echo "fake gh error: API rate limit exceeded for user ID (stub)" >&2
+    exit 1
+  fi
+  exit 0
+fi
+echo "stub gh: unexpected args: $*" >&2
+exit 1
+""")
+
+# Fake `curl`: logs the call; fails only when STUB_CURL_FAIL=1.
+_write_exec("curl", """#!/usr/bin/env bash
+echo "curl $*" >> "${STUB_CURL_LOG:-/tmp/t17-curl.log}"
+if [ "${STUB_CURL_FAIL:-0}" = "1" ]; then exit 1; fi
+exit 0
+""")
+
+
+def _stub_env(extra=None):
+    env = dict(os.environ)
+    env["PATH"] = _STUBBIN + os.pathsep + env.get("PATH", "")
+    env["GITHUB_REPOSITORY"] = "test/test"
+    env["DISPATCH_RETRY_DELAY"] = "0"
+    env["FAKE_DATE"] = "2026-12-09"
+    env["FAKE_TIME"] = "08:35"
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _run_sh(script, args=None, cwd=None, env_extra=None):
+    return _sp.run(
+        ["bash", os.path.join(SRC, ".github", "scripts", script)]
+        + (args or []),
+        cwd=cwd or TMP, env=_stub_env(env_extra),
+        capture_output=True, text=True, timeout=60)
+
+
+def _run_sh_out(cmd, env_extra=None):
+    # Run a bash -c snippet with window.sh sourced (function tests).
+    return _sp.run(
+        ["bash", "-c",
+         "source " + os.path.join(SRC, ".github", "scripts", "window.sh")
+         + "; " + cmd],
+        cwd=TMP, env=_stub_env(env_extra),
+        capture_output=True, text=True, timeout=60)
+
+
+def _marker_cwd(key=None):
+    d = tempfile.mkdtemp(prefix="rss-t17-", dir=TMP)
+    os.makedirs(os.path.join(d, ".github"), exist_ok=True)
+    if key is not None:
+        open(os.path.join(d, ".github", "last-check-completed"),
+             "w", encoding="utf-8").write(key + "\n")
+    return d
+
+
+def _gh_fresh(runs=None, fail_first=0, list_fail=False):
+    runs_file = os.path.join(
+        tempfile.mkdtemp(prefix="rss-t17-", dir=TMP), "runs.json")
+    json.dump(runs if runs is not None else [],
+              open(runs_file, "w", encoding="utf-8"))
+    d = tempfile.mkdtemp(prefix="rss-t17-", dir=TMP)
+    log = os.path.join(d, "gh.log")
+    count = os.path.join(d, "gh.count")
+    curl_log = os.path.join(d, "curl.log")
+    env = {"STUB_GH_RUNS_FILE": runs_file,
+           "STUB_GH_LOG": log,
+           "STUB_GH_COUNT_FILE": count,
+           "STUB_CURL_LOG": curl_log,
+           "STUB_GH_FAIL_FIRST": str(fail_first),
+           "STUB_GH_LIST_FAIL": "1" if list_fail else "0"}
+    return env, log, count, curl_log
+
+
+def _gh_calls(log):
+    try:
+        return open(log, encoding="utf-8").read()
+    except OSError:
+        return ""
+
+
+def _gh_dispatch_count(count_file):
+    try:
+        return int(open(count_file, encoding="utf-8").read().strip())
+    except (OSError, ValueError):
+        return 0
+
+
+# T17a: window_key_from_hm boundaries (weak-guard replacement for the
+# old static T15g3: the mapping is now executed, not substring-matched).
+_hm_cases = [("06:00", "2026-12-09-06"), ("06:14", "2026-12-09-06"),
+             ("06:15", ""), ("08:30", "2026-12-09-08"),
+             ("08:44", "2026-12-09-08"), ("08:45", ""),
+             ("18:00", "2026-12-09-18"), ("18:14", "2026-12-09-18"),
+             ("18:15", ""), ("12:00", "")]
+_hm_ok = True
+for _hm, _want in _hm_cases:
+    _r = _run_sh_out(f'window_key_from_hm "{_hm}"')
+    if _r.stdout.strip() != _want or _r.returncode != 0:
+        _hm_ok = False
+check("T17a window_key_from_hm: 06:00/06:14, 08:30/08:44, 18:00/18:14 dispatch; edges do not",
+      _hm_ok, str(_hm_cases))
+
+# T17b: window_key_from_cron ("0 6"->-06, "30 8"->-08, "0 18"->-18).
+_cron_cases = [("0 6", "2026-12-09-06"), ("30 8", "2026-12-09-08"),
+               ("0 18", "2026-12-09-18"), ("0 6 * * *", "2026-12-09-06"),
+               ("30 8 * * *", "2026-12-09-08"),
+               ("0 18 * * *", "2026-12-09-18"), ("0 7", ""),
+               ("*/5 * * * *", "")]
+_cron_ok = True
+for _cr, _want in _cron_cases:
+    _r = _run_sh_out(f'window_key_from_cron "{_cr}"')
+    if _r.stdout.strip() != _want or _r.returncode != 0:
+        _cron_ok = False
+check("T17b window_key_from_cron maps the three crons, rejects the rest",
+      _cron_ok, str(_cron_cases))
+
+# T17c: dispatch, HM 08:35 + stale marker -> dispatches once with the
+# window_key input, and NEVER writes the marker.
+_env, _log, _count, _curl = _gh_fresh()
+_d = _marker_cwd("2026-12-09-06")
+_r = _run_sh("dispatch-check.sh", cwd=_d, env_extra=_env)
+_marker_after = open(os.path.join(
+    _d, ".github", "last-check-completed"), encoding="utf-8").read()
+check("T17c dispatch 08:35 + stale marker: dispatches once, marker untouched",
+      _r.returncode == 0 and _gh_dispatch_count(_count) == 1
+      and "window_key=2026-12-09-08" in _gh_calls(_log)
+      and _marker_after.strip() == "2026-12-09-06",
+      f"rc={_r.returncode} out={_r.stdout.strip()[:160]}")
+
+# T17d: dispatch, fresh marker -> skip, no gh workflow run call.
+_env, _log, _count, _curl = _gh_fresh()
+_d = _marker_cwd("2026-12-09-08")
+_r = _run_sh("dispatch-check.sh", cwd=_d, env_extra=_env)
+check("T17d dispatch 08:35 + fresh marker: skips, no dispatch",
+      _r.returncode == 0 and _gh_dispatch_count(_count) == 0
+      and "already completed" in _r.stdout, _r.stdout.strip()[:120])
+
+# T17e: dispatch, marker from a LATER window -> skip (>= rule).
+_env, _log, _count, _curl = _gh_fresh()
+_d = _marker_cwd("2026-12-09-18")
+_r = _run_sh("dispatch-check.sh", cwd=_d, env_extra=_env)
+check("T17e dispatch: marker newer than key also skips",
+      _r.returncode == 0 and _gh_dispatch_count(_count) == 0)
+
+# T17f: dispatch, malformed marker -> fail open, dispatches.
+_env, _log, _count, _curl = _gh_fresh()
+_d = _marker_cwd("garbage")
+_r = _run_sh("dispatch-check.sh", cwd=_d, env_extra=_env)
+check("T17f dispatch: malformed marker is ignored, dispatches",
+      _r.returncode == 0 and _gh_dispatch_count(_count) == 1
+      and "malformed" in _r.stdout, _r.stdout.strip()[:120])
+
+# T17g: dispatch, check queued/in progress -> skip; runs-list API
+# failure -> dispatch proceeds anyway.
+_env, _log, _count, _curl = _gh_fresh(
+    runs=[{"status": "queued", "conclusion": None,
+           "createdAt": "2026-12-09T08:31:00Z"}])
+_d = _marker_cwd("2026-12-09-06")
+_r = _run_sh("dispatch-check.sh", cwd=_d, env_extra=_env)
+check("T17g1 dispatch: queued check-feeds run suppresses dispatch",
+      _r.returncode == 0 and _gh_dispatch_count(_count) == 0)
+_env, _log, _count, _curl = _gh_fresh(list_fail=True)
+_d = _marker_cwd("2026-12-09-06")
+_r = _run_sh("dispatch-check.sh", cwd=_d, env_extra=_env)
+check("T17g2 dispatch: runs-list API failure still dispatches",
+      _r.returncode == 0 and _gh_dispatch_count(_count) == 1)
+
+# T17h: dispatch retries (A1) — 2 failures then success exits 0 with
+# gh's stderr printed verbatim; 3 failures exits 1 after 3 attempts.
+_env, _log, _count, _curl = _gh_fresh(fail_first=2)
+_d = _marker_cwd("2026-12-09-06")
+_r = _run_sh("dispatch-check.sh", cwd=_d, env_extra=_env)
+check("T17h1 dispatch: 2 failures then success, stderr logged verbatim",
+      _r.returncode == 0 and _gh_dispatch_count(_count) == 3
+      and "API rate limit exceeded for user ID (stub)" in _r.stdout,
+      f"rc={_r.returncode}")
+_env, _log, _count, _curl = _gh_fresh(fail_first=3)
+_d = _marker_cwd("2026-12-09-06")
+_r = _run_sh("dispatch-check.sh", cwd=_d, env_extra=_env)
+check("T17h2 dispatch: 3 failures exits 1 after 3 attempts",
+      _r.returncode == 1 and _gh_dispatch_count(_count) == 3,
+      f"rc={_r.returncode}")
+
+# T17i: check-gate (B1) — cron-derived keys, marker >= key skips,
+# manual runs ungated without input, malformed input ignored.
+def _gate(event, schedule="", input_key="", marker=None):
+    d = _marker_cwd(marker)
+    out_file = os.path.join(d, "gh-output.txt")
+    env = {"GATE_EVENT_NAME": event,
+           "GATE_EVENT_SCHEDULE": schedule,
+           "GATE_INPUT_WINDOW_KEY": input_key,
+           "GITHUB_OUTPUT": out_file}
+    r = _run_sh("check-gate.sh", cwd=d, env_extra=env)
+    vals = {}
+    try:
+        for line in open(out_file, encoding="utf-8"):
+            k, _, v = line.strip().partition("=")
+            vals[k] = v
+    except OSError:
+        pass
+    return r.returncode, vals.get("skip"), vals.get("window_key"), r.stdout
+
+
+_i1 = _gate("schedule", "30 8 * * *", marker="2026-12-09-08")
+check("T17i1 gate: schedule 30 8 + fresh marker skips",
+      _i1[:3] == (0, "true", "2026-12-09-08"), str(_i1[:3]))
+check("T17i2 gate: schedule 30 8 + stale marker runs",
+      _gate("schedule", "30 8 * * *", marker="2026-12-09-06")[1:3] ==
+      ("false", "2026-12-09-08"))
+check("T17i3 gate: schedule 0 6 + no marker runs",
+      _gate("schedule", "0 6 * * *")[1:3] == ("false", "2026-12-09-06"))
+check("T17i4 gate: manual run without window_key runs ungated",
+      _gate("workflow_dispatch")[1:3] == ("false", ""))
+check("T17i5 gate: manual run with window_key + fresh marker skips",
+      _gate("workflow_dispatch", input_key="2026-12-09-18",
+            marker="2026-12-09-18")[1:3] == ("true", "2026-12-09-18"))
+check("T17i6 gate: manual run with malformed window_key runs ungated",
+      _gate("workflow_dispatch", input_key="banana")[1:3] == ("false", ""))
+check("T17i7 gate: unrecognised cron runs ungated (late-cron backup)",
+      _gate("schedule", "0 7 * * *")[1:3] == ("false", ""))
+
+# T17j-m: watchdog recovery (A2). Fake clock 2026-12-09 09:05 UTC:
+# most recent window is 08:30 (age 35 min, inside the ~6h limit).
+_WD_EPOCH = _calendar.timegm((2026, 12, 9, 9, 5, 0, 0, 0, 0))
+_WD_ENV = {"FAKE_DATE": "2026-12-09", "FAKE_TIME": "09:05",
+           "FAKE_EPOCH": str(_WD_EPOCH)}
+
+
+def _wd_extra(env):
+    merged = dict(_WD_ENV)
+    merged.update(env)
+    return merged
+
+
+_env, _log, _count, _curl = _gh_fresh()
+_d = _marker_cwd("2026-12-09-06")
+_r = _run_sh("watchdog-recover.sh", cwd=_d,
+             env_extra=_wd_extra(_env))
+check("T17j watchdog: missed 08:30 window (35 min old) is dispatched",
+      _r.returncode == 0 and _gh_dispatch_count(_count) == 1
+      and "window_key=2026-12-09-08" in _gh_calls(_log),
+      f"rc={_r.returncode} out={_r.stdout.strip()[:160]}")
+_env, _log, _count, _curl = _gh_fresh()
+_d = _marker_cwd("2026-12-09-08")
+_r = _run_sh("watchdog-recover.sh", cwd=_d,
+             env_extra=_wd_extra(_env))
+check("T17k watchdog: completed window is not re-dispatched",
+      _r.returncode == 0 and _gh_dispatch_count(_count) == 0)
+_env, _log, _count, _curl = _gh_fresh(
+    runs=[{"status": "completed", "conclusion": "failure",
+           "createdAt": "2026-12-09T08:35:00Z"},
+          {"status": "completed", "conclusion": "failure",
+           "createdAt": "2026-12-09T08:50:00Z"}])
+_d = _marker_cwd("2026-12-09-06")
+_r = _run_sh("watchdog-recover.sh", cwd=_d,
+             env_extra=_wd_extra(dict(
+                 _env, TELEGRAM_BOT_TOKEN="tok123",
+                 TELEGRAM_CHAT_ID="111")))
+_curl_log = open(_curl, encoding="utf-8").read() if os.path.exists(
+    _curl) else ""
+check("T17l watchdog: 2 failures since window start -> no dispatch, Telegram alert sent",
+      _r.returncode == 0 and _gh_dispatch_count(_count) == 0
+      and "sendMessage" in _curl_log
+      and "2026-12-09-08" in _curl_log,
+      f"rc={_r.returncode} curl={_curl_log[:160]}")
+_env, _log, _count, _curl = _gh_fresh(
+    runs=[{"status": "completed", "conclusion": "failure",
+           "createdAt": "2026-12-09T08:35:00Z"}])
+_d = _marker_cwd("2026-12-09-06")
+_r = _run_sh("watchdog-recover.sh", cwd=_d,
+             env_extra=_wd_extra(_env))
+check("T17m1 watchdog: 1 failure (below cap) still dispatches",
+      _r.returncode == 0 and _gh_dispatch_count(_count) == 1)
+_env, _log, _count, _curl = _gh_fresh(
+    runs=[{"status": "in_progress", "conclusion": None,
+           "createdAt": "2026-12-09T08:35:00Z"}])
+_d = _marker_cwd("2026-12-09-06")
+_r = _run_sh("watchdog-recover.sh", cwd=_d,
+             env_extra=_wd_extra(_env))
+check("T17m2 watchdog: in-progress check suppresses recovery",
+      _r.returncode == 0 and _gh_dispatch_count(_count) == 0)
+_env, _log, _count, _curl = _gh_fresh(list_fail=True)
+_d = _marker_cwd("2026-12-09-06")
+_r = _run_sh("watchdog-recover.sh", cwd=_d,
+             env_extra=_wd_extra(_env))
+check("T17m3 watchdog: runs-list API failure -> NO dispatch, exit 0 (retry next run)",
+      _r.returncode == 0 and _gh_dispatch_count(_count) == 0)
+# Too old: fake clock 2026-12-10 01:00 UTC, most recent window is
+# 2026-12-09-18, age 7h > 6h.
+_env, _log, _count, _curl = _gh_fresh()
+_d = _marker_cwd("2026-12-09-06")
+_old_env = {"FAKE_DATE": "2026-12-10", "FAKE_TIME": "01:00",
+            "FAKE_EPOCH": str(_calendar.timegm(
+                (2026, 12, 10, 1, 0, 0, 0, 0, 0)))}
+_r = _run_sh("watchdog-recover.sh", cwd=_d,
+             env_extra=dict(_env, **_old_env))
+check("T17n watchdog: window older than ~6h is not recovered",
+      _r.returncode == 0 and _gh_dispatch_count(_count) == 0)
+
+# T17o: push-state.sh marker merge (B2) — rebase conflict, newest
+# VALID window string wins; a malformed side never wins. Built with a
+# local bare remote so no network is involved.
+def _push_state_merge(ours_marker, theirs_marker):
+    base = tempfile.mkdtemp(prefix="rss-t17-ps-", dir=TMP)
+    bare = os.path.join(base, "origin.git")
+    _sp.run(["git", "init", "--bare", "-q", bare], check=True,
+            capture_output=True)
+    env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+               GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+    seed = os.path.join(base, "seed")
+    _sp.run(["git", "init", "-q", "-b", "main", seed], check=True,
+            capture_output=True)
+    _sp.run(["git", "-C", seed, "remote", "add", "origin", bare],
+            check=True, capture_output=True)
+    os.makedirs(os.path.join(seed, ".github"), exist_ok=True)
+    open(os.path.join(seed, ".github", "last-check-completed"),
+         "w", encoding="utf-8").write("2026-12-08-18\n")
+    open(os.path.join(seed, "bot-state.json"),
+         "w", encoding="utf-8").write('{"offset": 1}\n')
+    open(os.path.join(seed, "seen.json"),
+         "w", encoding="utf-8").write('{"guids": []}\n')
+    _sp.run(["git", "-C", seed, "add", "-A"], check=True,
+            capture_output=True, env=env)
+    _sp.run(["git", "-C", seed, "commit", "-q", "-m", "seed"],
+            check=True, capture_output=True, env=env)
+    _sp.run(["git", "-C", seed, "push", "-q", "origin", "main"],
+            check=True, capture_output=True, env=env)
+    work = os.path.join(base, "work")
+    _sp.run(["git", "clone", "-q", "-b", "main", bare, work], check=True,
+            capture_output=True, env=env)
+    open(os.path.join(work, ".github", "last-check-completed"),
+         "w", encoding="utf-8").write(ours_marker + "\n")
+    _sp.run(["git", "-C", work, "add", "-A"], check=True,
+            capture_output=True, env=env)
+    _sp.run(["git", "-C", work, "commit", "-q", "-m", "ours"],
+            check=True, capture_output=True, env=env)
+    other = os.path.join(base, "other")
+    _sp.run(["git", "clone", "-q", "-b", "main", bare, other], check=True,
+            capture_output=True, env=env)
+    open(os.path.join(other, ".github", "last-check-completed"),
+         "w", encoding="utf-8").write(theirs_marker + "\n")
+    _sp.run(["git", "-C", other, "add", "-A"], check=True,
+            capture_output=True, env=env)
+    _sp.run(["git", "-C", other, "commit", "-q", "-m", "theirs"],
+            check=True, capture_output=True, env=env)
+    _sp.run(["git", "-C", other, "push", "-q", "origin", "main"],
+            check=True, capture_output=True, env=env)
+    # Uncommitted seen.json change so push-state.sh has something to
+    # commit (it exits early on a clean tree); the marker conflict
+    # then fires on `git pull --rebase origin main`.
+    open(os.path.join(work, "seen.json"),
+         "w", encoding="utf-8").write('{"guids": ["x"]}\n')
+    r = _sp.run(["bash", os.path.join(
+        SRC, ".github", "scripts", "push-state.sh"),
+        "test marker merge"], cwd=work, env=_stub_env(),
+        capture_output=True, text=True, timeout=60)
+    merged = open(os.path.join(work, ".github", "last-check-completed"),
+                  encoding="utf-8").read().strip()
+    return r.returncode, merged, r.stdout + r.stderr
+
+
+_rc, _merged, _out = _push_state_merge(
+    "2026-12-09-08", "2026-12-09-06")
+check("T17o1 push-state: marker conflict, newest valid wins",
+      _rc == 0 and _merged == "2026-12-09-08",
+      f"rc={_rc} merged={_merged}")
+_rc, _merged, _out = _push_state_merge("garbage", "2026-12-09-06")
+check("T17o2 push-state: malformed ours loses to valid theirs",
+      _rc == 0 and _merged == "2026-12-09-06",
+      f"rc={_rc} merged={_merged}")
+
+# T17p: workflow structure — watchdog has its own concurrency group,
+# check-feeds has the window_key input + a success-gated record step,
+# the dispatch step keeps if: always() (weak guard), CI + requirements
+# exist.
+_wd = _yaml.safe_load(open(os.path.join(
+    SRC, ".github", "workflows", "poll-watchdog.yml"),
+    encoding="utf-8").read())
+_cf = _yaml.safe_load(open(os.path.join(
+    SRC, ".github", "workflows", "check-feeds.yml"),
+    encoding="utf-8").read())
+_cf_steps = _cf["jobs"]["check"]["steps"]
+_record = [s for s in _cf_steps
+           if s.get("name") == "Record completed window"]
+_dispatch = [s for s in
+             _wf["bot-poll.yml"][0]["jobs"]["poll"]["steps"]
+             if s.get("name") == "Dispatch check-feeds in window"]
+_req = open(os.path.join(SRC, "requirements.txt"),
+            encoding="utf-8").read()
+check("T17p1 watchdog has its own concurrency group, never cancelled",
+      _wd.get("concurrency", {}).get("group") == "poll-watchdog"
+      and _wd.get("concurrency", {}).get("cancel-in-progress") is False)
+check("T17p2 check-feeds: optional window_key input + success-gated record step",
+      "window_key" in (_cf.get(True, _cf.get("on", {}))
+                       .get("workflow_dispatch", {}).get("inputs", {}))
+      and len(_record) == 1
+      and "success()" in str(_record[0].get("if", ""))
+      and "last-check-completed" in _record[0].get("run", ""))
+check("T17p3 dispatch step keeps if: always() (weak guard only)",
+      len(_dispatch) == 1
+      and _dispatch[0].get("if") == "always()")
+check("T17p4 CI workflow + requirements.txt (pyyaml, Pillow) exist",
+      os.path.exists(os.path.join(
+          SRC, ".github", "workflows", "ci.yml"))
+      and "pyyaml" in _req and "Pillow" in _req)
 
 botmod.PACE_SECONDS = 1.0  # restore
 

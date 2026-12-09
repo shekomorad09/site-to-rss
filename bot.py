@@ -13,10 +13,19 @@ Stdlib only — raw Telegram Bot API calls via urllib, no python-telegram-bot.
 Usage:
     python3 bot.py --poll    # one getUpdates round (no long polling)
     python3 bot.py --check   # regenerate feeds + post all current items
+    python3 bot.py --poll-loop  # long-poll loop (Phase B, PREPARE ONLY:
+                             # nothing invokes it yet — bot-poll.yml still
+                             # runs --poll; started by hand / systemd on
+                             # the VM, never in Actions, never alongside
+                             # another poller on the same token)
 
 Env:
     TELEGRAM_BOT_TOKEN  — bot token (GitHub secret; never in code/logs)
     TELEGRAM_CHAT_ID    — DM chat id to notify (GitHub secret)
+    BOT_STATE_FILE      — --poll-loop ONLY: local offset-state file on
+                          the host (default bot-state.local.json, never
+                          git-tracked). --poll/--check always use the
+                          repo bot-state.json and never read this.
     ALLOWED_CHAT_IDS    — comma-separated chat ids allowed to command the
                           bot. If unset, the first /start self-registers
                           and later /start from others is ignored.
@@ -32,6 +41,10 @@ State files (in the repo, committed by the workflows):
     bot-state.json  — getUpdates offset + allowed chat ids + last runs
                       + pending button-flow input (per chat)
                       + failed_updates dead-letter list + pending_cleared
+                      (Actions --poll/--check ONLY; the loop never
+                      writes this file — see BOT_STATE_FILE above)
+    bot-state.local.json — same shape, on the host only (gitignored):
+                      the --poll-loop offset state. Never committed.
     adapter-requests.json — custom-adapter requests from the 🔧 button
                       (url + photo file_id + comment); Dan builds them.
 """
@@ -97,9 +110,15 @@ CHOICES_TEXT = "📋 الاختيارات"
 MENU_TEXT = "القايمة الرئيسية — اختار 👇"
 
 
-# ------------------------------------------------------------------ json io
-def load_json(name, default):
-    path = os.path.join(BASE_DIR, name)
+# ------------------------------------------------- Phase B: long polling
+# Long-poll loop settings (Claude arbitration, 9 Dec 2026, point 3).
+# DORMANT: nothing in this repo invokes poll_loop() yet — bot-poll.yml
+# still runs one-shot --poll, and --poll/--check behaviour is unchanged.
+POLL_LOOP_TIMEOUT = 30           # getUpdates long-poll timeout (seconds)
+POLL_LOOP_ERROR_SLEEP_SECONDS = 30  # pause after a failed fetch round
+
+
+def load_json_path(path, default):
     try:
         with open(path, encoding="utf-8") as f:
             return json.load(f)
@@ -107,16 +126,39 @@ def load_json(name, default):
         return default
 
 
-def save_json(name, data):
+def save_json_path(path, data):
     """Atomic write: temp file in the same directory, then os.replace —
     a crash mid-write can never leave a half-written state file behind
     (the 8 Dec 2026 incident was a torn bot-state.json)."""
-    path = os.path.join(BASE_DIR, name)
     tmp = f"{path}.{os.getpid()}.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2, sort_keys=True)
         f.write("\n")
     os.replace(tmp, path)
+
+
+# Where the long-poll loop keeps its offset state. The loop must never
+# write the git-tracked bot-state.json, so it uses a local file on the
+# host instead: BOT_STATE_FILE when set, else bot-state.local.json
+# next to bot.py (gitignored, never committed).
+DEFAULT_LOOP_STATE_FILENAME = "bot-state.local.json"
+
+
+def resolve_loop_state_file(env=None):
+    env = os.environ if env is None else env
+    override = (env or {}).get("BOT_STATE_FILE") or ""
+    if override.strip():
+        return override.strip()
+    return os.path.join(BASE_DIR, DEFAULT_LOOP_STATE_FILENAME)
+
+
+# ------------------------------------------------------------------ json io
+def load_json(name, default):
+    return load_json_path(os.path.join(BASE_DIR, name), default)
+
+
+def save_json(name, data):
+    save_json_path(os.path.join(BASE_DIR, name), data)
 
 
 # ------------------------------------------------------------------ Bot API
@@ -164,9 +206,9 @@ class BotAPI:
             return resp
         raise RuntimeError(f"Telegram {method} failed after 3 attempts")
 
-    def get_updates(self, offset):
+    def get_updates(self, offset, timeout=0):
         return self.call("getUpdates",
-                         {"offset": offset, "timeout": 0})["result"]
+                         {"offset": offset, "timeout": timeout})["result"]
 
     def send_message(self, chat_id, text, reply_markup=None):
         params = {"chat_id": chat_id, "text": text,
@@ -434,7 +476,7 @@ def slugify(text):
 
 
 class Bot:
-    def __init__(self, api, env=None):
+    def __init__(self, api, env=None, state_file=None):
         self.api = api
         self.env = env or os.environ
         self.sources = load_json("sources.json", {})
@@ -444,9 +486,16 @@ class Bot:
         # seen.json v2: missing keys default to {} / None.
         self.seen.setdefault("seen_at", {})
         self.seen.setdefault("deliveries", {})
-        self.state = load_json("bot-state.json",
-                               {"offset": 0, "allowed_chat_ids": [],
-                                "last_check": None, "last_poll": None})
+        # Phase B: state backend. state_file=None (default) = the repo
+        # bot-state.json, exactly as before — the Actions --poll/--check
+        # modes always use this. Only --poll-loop passes a state_file
+        # (env BOT_STATE_FILE or bot-state.local.json), so the loop
+        # never writes the git-tracked bot-state.json.
+        self.state_file = state_file
+        self.state = load_json_path(
+            self._state_path(),
+            {"offset": 0, "allowed_chat_ids": [],
+             "last_check": None, "last_poll": None})
         self.requests = load_json("adapter-requests.json", [])
         self.check_failures = []  # source keys whose build failed (9e)
         # + "telegram-token" / "telegram-target" / "telegram" (M1):
@@ -477,8 +526,13 @@ class Bot:
     def is_allowed(self, chat_id):
         return chat_id in self.allowed_ids()
 
+    def _state_path(self):
+        if self.state_file is not None:
+            return self.state_file
+        return os.path.join(BASE_DIR, "bot-state.json")
+
     def save_state(self):
-        save_json("bot-state.json", self.state)
+        save_json_path(self._state_path(), self.state)
         save_json("sources.json", self.sources)
         save_json("templates.json", self.templates)
         save_json("seen.json", self.seen)
@@ -1126,20 +1180,7 @@ class Bot:
         return "other"
 
     # -- modes --------------------------------------------------------
-    def poll(self):
-        if self.api is None:
-            print("TELEGRAM_BOT_TOKEN not set — poll skipped")
-            return 0
-        self.poll_failures = 0
-        offset = self.state.get("offset", 0)
-        updates = self.api.get_updates(offset)
-        # One line per poll: the offset sent + every fetched update's
-        # id/type, so "empty queue" vs "ignored update" is a log read.
-        fetched = ", ".join(
-            f"{u.get('update_id')}={self._update_kind(u)}"
-            for u in updates)
-        print(f"poll: getUpdates offset={offset} fetched {len(updates)}"
-              + (f": {fetched}" if fetched else ": (none)"))
+    def _log_gaps(self, offset, updates):
         # Gap detector: if the first fetched id is past the offset we
         # sent, the ids in between were assigned to something this poll
         # never saw. They are "unaccounted" — never "lost": this code
@@ -1163,47 +1204,70 @@ class Bot:
                             "run_id": run_id, "allowed_updates": None})
             del gaps[20:]
             self.save_state()
-        n = 0
-        for upd in updates:
-            update_id = upd.get("update_id")
-            if update_id is None:
-                print("  !!! update without update_id, skipping")
-                continue
-            try:
-                if "callback_query" in upd:
-                    self.handle_callback(upd["callback_query"])
+
+    def _handle_update(self, upd):
+        """Handle one fetched update, then advance + persist the offset
+        past it. Returns 1 if the update was counted, 0 if it had no
+        update_id and was skipped. A dispatch failure dead-letters the
+        update (failed_updates) instead of head-of-line-blocking the
+        queue — shared verbatim by poll() and poll_loop()."""
+        update_id = upd.get("update_id")
+        if update_id is None:
+            print("  !!! update without update_id, skipping")
+            return 0
+        try:
+            if "callback_query" in upd:
+                self.handle_callback(upd["callback_query"])
+            else:
+                msg = upd.get("message") or {}
+                chat = msg.get("chat", {})
+                chat_id = chat.get("id")
+                if "photo" in msg:
+                    self.handle_photo(chat_id, msg)
                 else:
-                    msg = upd.get("message") or {}
-                    chat = msg.get("chat", {})
-                    chat_id = chat.get("id")
-                    if "photo" in msg:
-                        self.handle_photo(chat_id, msg)
-                    else:
-                        self.handle_message(chat_id, msg.get("text", ""))
-            except Exception as e:
-                # Dead-letter, DELIBERATE: a poison update must never
-                # head-of-line-block the whole poll queue — the user's
-                # commands would pile up behind it and the bot would
-                # look dead. So the offset advances past the bad
-                # update, and the failure stays visible here in the
-                # logs and in bot-state.json "failed_updates" instead
-                # of silently vanishing or stalling everything.
-                self.poll_failures += 1
-                now = datetime.now(timezone.utc).strftime(
-                    "%Y-%m-%dT%H:%M:%SZ")
-                print(f"  !!! update {update_id} FAILED "
-                      f"(dead-lettered): {e}")
-                failed = self.state.setdefault("failed_updates", [])
-                failed.insert(0, {"update_id": update_id, "at": now,
-                                  "error": str(e)[:200]})
-                del failed[20:]
-                self.state["offset"] = update_id + 1
-                self.save_state()
-                n += 1
-                continue
+                    self.handle_message(chat_id, msg.get("text", ""))
+        except Exception as e:
+            # Dead-letter, DELIBERATE: a poison update must never
+            # head-of-line-block the whole poll queue — the user's
+            # commands would pile up behind it and the bot would
+            # look dead. So the offset advances past the bad
+            # update, and the failure stays visible here in the
+            # logs and in bot-state.json "failed_updates" instead
+            # of silently vanishing or stalling everything.
+            self.poll_failures += 1
+            now = datetime.now(timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ")
+            print(f"  !!! update {update_id} FAILED "
+                  f"(dead-lettered): {e}")
+            failed = self.state.setdefault("failed_updates", [])
+            failed.insert(0, {"update_id": update_id, "at": now,
+                              "error": str(e)[:200]})
+            del failed[20:]
             self.state["offset"] = update_id + 1
             self.save_state()
-            n += 1
+            return 1
+        self.state["offset"] = update_id + 1
+        self.save_state()
+        return 1
+
+    def poll(self):
+        if self.api is None:
+            print("TELEGRAM_BOT_TOKEN not set — poll skipped")
+            return 0
+        self.poll_failures = 0
+        offset = self.state.get("offset", 0)
+        updates = self.api.get_updates(offset)
+        # One line per poll: the offset sent + every fetched update's
+        # id/type, so "empty queue" vs "ignored update" is a log read.
+        fetched = ", ".join(
+            f"{u.get('update_id')}={self._update_kind(u)}"
+            for u in updates)
+        print(f"poll: getUpdates offset={offset} fetched {len(updates)}"
+              + (f": {fetched}" if fetched else ": (none)"))
+        self._log_gaps(offset, updates)
+        n = 0
+        for upd in updates:
+            n += self._handle_update(upd)
         self.state["last_poll"] = datetime.now(timezone.utc).strftime(
             "%Y-%m-%dT%H:%M:%SZ")
         self.save_state()
@@ -1211,6 +1275,63 @@ class Bot:
               + (f", {self.poll_failures} failed (dead-lettered)"
                  if self.poll_failures else ""))
         return n
+
+    def poll_loop(self, max_rounds=None):
+        """Long-poll loop (Phase B, PREPARE ONLY).
+
+        Loops getUpdates(timeout=30), handles each update, then
+        persists the offset — the latency fix from Claude's 9 Dec 2026
+        arbitration (point 3). DORMANT: nothing invokes it yet.
+        bot-poll.yml still runs one-shot --poll; this is started by
+        hand (or as a systemd service with Restart=always) on the VM,
+        never in Actions, and never alongside another poller on the
+        same token.
+
+        max_rounds caps the loop for tests (None = run forever).
+        A failed fetch round is logged and retried after
+        POLL_LOOP_ERROR_SLEEP_SECONDS instead of killing the loop;
+        Ctrl-C ends it cleanly (the offset is already persisted after
+        every handled update, so nothing is lost). A SIGTERM just
+        stops the process; same guarantee. Returns the number of
+        updates handled.
+        """
+        if self.api is None:
+            print("TELEGRAM_BOT_TOKEN not set — poll loop skipped")
+            return 0
+        self.poll_failures = 0
+        total = 0
+        rounds = 0
+        print(f"poll-loop: starting (timeout={POLL_LOOP_TIMEOUT}s, "
+              f"state={self._state_path()})")
+        try:
+            while True:
+                offset = self.state.get("offset", 0)
+                try:
+                    updates = self.api.get_updates(offset,
+                                                   POLL_LOOP_TIMEOUT)
+                except Exception as e:
+                    print(f"poll-loop: getUpdates failed ({e}) — "
+                          f"retrying in "
+                          f"{POLL_LOOP_ERROR_SLEEP_SECONDS}s")
+                    time.sleep(POLL_LOOP_ERROR_SLEEP_SECONDS)
+                    continue
+                fetched = ", ".join(
+                    f"{u.get('update_id')}={self._update_kind(u)}"
+                    for u in updates)
+                print(f"poll-loop: getUpdates offset={offset} "
+                      f"fetched {len(updates)}"
+                      + (f": {fetched}" if fetched else ": (none)"))
+                self._log_gaps(offset, updates)
+                for upd in updates:
+                    total += self._handle_update(upd)
+                rounds += 1
+                if max_rounds is not None and rounds >= max_rounds:
+                    print(f"poll-loop: stopping after {rounds} round(s), "
+                          f"{total} updates handled")
+                    return total
+        except KeyboardInterrupt:
+            print(f"poll-loop: interrupted after {total} updates handled")
+            return total
 
     def _backfill_seen_at(self):
         """seen.json v2: legacy guids with no seen_at get backfilled
@@ -1349,19 +1470,25 @@ def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else "--help"
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     api = BotAPI(token) if token else None
-    bot = Bot(api)
     if mode == "--poll":
+        bot = Bot(api)
         bot.poll()
         if bot.poll_failures:
             print(f"poll: {bot.poll_failures} update(s) failed "
                   f"(dead-lettered — see bot-state.json failed_updates)")
             sys.exit(1)
     elif mode == "--check":
+        bot = Bot(api)
         bot.check_and_post()
         if bot.check_failures:
             print(f"check: {len(bot.check_failures)} check failure(s): "
                   f"{', '.join(bot.check_failures)}")
             sys.exit(1)
+    elif mode == "--poll-loop":
+        # Phase B, PREPARE ONLY — dormant: no workflow invokes this.
+        # Local-file state only (never the git-tracked bot-state.json).
+        bot = Bot(api, state_file=resolve_loop_state_file())
+        bot.poll_loop()
     else:
         print(__doc__)
         sys.exit(2)

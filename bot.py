@@ -88,6 +88,12 @@ CANCEL_KEYBOARD = {"inline_keyboard": [
     [_btn("❌ إلغاء", "menu:cancel")],
 ]}
 
+# زرار الاختيارات الدائم (ReplyKeyboardMarkup): بيظهر تحت شريط الكتابة
+# وبيفضل ثابت مرة واحدة يتبعت — مش لازم يتبعت مع كل رسالة.
+CHOICES_KB = {"keyboard": [[{"text": "📋 الاختيارات"}]],
+              "resize_keyboard": True, "is_persistent": True}
+CHOICES_TEXT = "📋 الاختيارات"
+
 MENU_TEXT = "القايمة الرئيسية — اختار 👇"
 
 
@@ -175,14 +181,24 @@ class BotAPI:
             params["text"] = text
         return self.call("answerCallbackQuery", params)
 
-    def send_photo(self, chat_id, photo_url, caption):
-        return self.call("sendPhoto",
-                         {"chat_id": chat_id, "photo": photo_url,
-                          "caption": caption})
+    def send_photo(self, chat_id, photo_url, caption, reply_markup=None):
+        params = {"chat_id": chat_id, "photo": photo_url,
+                  "caption": caption}
+        if reply_markup is not None:
+            params["reply_markup"] = reply_markup
+        return self.call("sendPhoto", params)
 
-    def send_photo_file(self, chat_id, photo_bytes, caption):
+    def send_photo_file(self, chat_id, photo_bytes, caption,
+                        reply_markup=None):
         """Upload a photo as a file (multipart) instead of by URL."""
         boundary = "----feedpulseboundary7d3f"
+        markup_part = ""
+        if reply_markup is not None:
+            markup_part = (
+                f"--{boundary}\r\n"
+                'Content-Disposition: form-data; '
+                'name="reply_markup"\r\n\r\n'
+                f"{json.dumps(reply_markup, ensure_ascii=False)}\r\n")
         head = (
             f"--{boundary}\r\n"
             'Content-Disposition: form-data; name="chat_id"\r\n\r\n'
@@ -190,6 +206,7 @@ class BotAPI:
             f"--{boundary}\r\n"
             'Content-Disposition: form-data; name="caption"\r\n\r\n'
             f"{caption}\r\n"
+            f"{markup_part}"
             f"--{boundary}\r\n"
             'Content-Disposition: form-data; name="photo"; filename="cover.jpg"\r\n'
             "Content-Type: image/jpeg\r\n\r\n"
@@ -295,30 +312,34 @@ def photo_bytes_for(url, max_side=1280):
         return None
 
 
-def send_with_photo(api, chat_id, img, caption):
+def send_with_photo(api, chat_id, img, caption, reply_markup=None):
     """Send a caption with its image: upload the file first (the bot
     downloads and re-encodes it), fall back to the image URL, then text.
     Returns a status string: "photo" (file upload), "url_photo" (URL
     send), "text" (item has no image — plain text is the normal path),
     or "text_fallback" (item HAS an image but both photo routes failed).
     If even the text send raises, it propagates: that is a total
-    failure, not a fallback."""
+    failure, not a fallback.
+    reply_markup is attached only when given: None means exactly the
+    old behaviour — no reply_markup is sent anywhere, so the
+    check-feeds posting path (which never passes one) is unchanged."""
+    kw = {} if reply_markup is None else {"reply_markup": reply_markup}
     if not img:
-        api.send_message(chat_id, caption)
+        api.send_message(chat_id, caption, **kw)
         return "text"
     data = photo_bytes_for(img)
     if data:
         try:
-            api.send_photo_file(chat_id, data, caption)
+            api.send_photo_file(chat_id, data, caption, **kw)
             return "photo"
         except Exception as e:
             print(f"  ! sendPhoto upload failed ({e}), trying URL")
     try:
-        api.send_photo(chat_id, img, caption)
+        api.send_photo(chat_id, img, caption, **kw)
         return "url_photo"
     except Exception as e:
         print(f"  !!! sendPhoto failed ({e}), falling back to text")
-    api.send_message(chat_id, caption)
+    api.send_message(chat_id, caption, **kw)
     return "text_fallback"
 
 
@@ -494,6 +515,9 @@ class Bot:
 
     # -- commands ----------------------------------------------------
     def cmd_start(self, chat_id):
+        # رسالة واحدة بتشيل reply_markup واحد بس: زرار الاختيارات الدائم
+        # (ReplyKeyboardMarkup) بيتبعت في رسالة لوحده قبل رسالة القايمة،
+        # عشان قايمة الأزرار (MAIN_MENU) تفضل زي ما هي.
         if not self.allowed_ids():
             self.state.setdefault("allowed_chat_ids", []).append(chat_id)
             self.save_state()
@@ -501,8 +525,12 @@ class Bot:
                        "أهلاً 👋 أنا بوت site-to-rss.\n"
                        "سجّلت الشات ده كشات التحكم والإشعارات.\n"
                        "اختار من القايمة 👇",
-                       reply_markup=MAIN_MENU)
+                       reply_markup=CHOICES_KB)
+            self.reply(chat_id, MENU_TEXT, reply_markup=MAIN_MENU)
         elif self.is_allowed(chat_id):
+            self.reply(chat_id,
+                       "دوس 📋 الاختيارات في أي وقت عشان تفتح القايمة 👇",
+                       reply_markup=CHOICES_KB)
             self.reply(chat_id, MENU_TEXT, reply_markup=MAIN_MENU)
         # غير مصرّح: تجاهل صامت.
 
@@ -784,7 +812,8 @@ class Bot:
                                  body_limit)
         if len(text) > limit:
             text = text[:limit - 1] + "…"
-        send_with_photo(self.api, chat_id, img, text)
+        send_with_photo(self.api, chat_id, img, text,
+                        reply_markup=CHOICES_KB)
 
     def _newest_item(self):
         import xml.etree.ElementTree as ET
@@ -1038,6 +1067,11 @@ class Bot:
         if not text:
             return
         if not text.startswith("/"):
+            # زرار الاختيارات الدائم: بيفتح نفس قايمة /menu.
+            if text.strip() == CHOICES_TEXT and self.is_allowed(chat_id):
+                self._clear_pending(chat_id)
+                self.cmd_menu(chat_id)
+                return
             # نص عادي: استهلكه كإدخال منتظر لو فيه حالة انتظار
             # (لينك بعد زرار ➕/🔍، أو لينك/تعليق بعد زرار 🔧).
             if self.is_allowed(chat_id) and self._pending(chat_id):

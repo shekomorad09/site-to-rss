@@ -86,10 +86,33 @@
 - `templates.json` — قوالب البوستات
 - `seen.json` — روابط الأخبار اللي اتبعتت قبل كده
 - `bot-state.json` — offset بتاع getUpdates + الشاتات المصرّح بيها
+- `.github/last-check-completed` — علامة الإكمال: مفتاح آخر نافذة
+  فحص اكتملت بنجاح (`YYYY-MM-DD-06/08/18`)؛ بيكتبها
+  `check-feeds.yml` بعد نجاح الفحص، وبيقراها الإرسال والبوابة
+  والـ watchdog. (الملف القديم `.github/last-check-dispatch` كان
+  معناه "اتُبعت" مش "اكتمل" ومبقاش حد يقراه.)
+- `.github/scripts/window.sh` — مصدر واحد لمواعيد نوافذ الفحص
+  التلاتة ومفاتيحها؛ كل الـ workflows بتستخدمه
+- `.github/scripts/dispatch-check.sh` — إرسال `check-feeds.yml`
+  في النافذة (من `bot-poll.yml`): بيتخطى لو النافذة اكتملت أو لو
+  فيه فحص شغال، وبيعاود المحاولة 3 مرات
+- `.github/scripts/check-gate.sh` — بوابة `check-feeds.yml`:
+  تخطَّ لو النافذة اكتملت، وإلا شغّل الفحص
+- `.github/scripts/watchdog-recover.sh` — تعويض `poll-watchdog.yml`
+  لأحدث نافذة فاتت (عمرها ≤ ~6 ساعات، وبحد محاولتين)
+- `.github/scripts/push-state.sh` — دفع الحالة مع دمج آمن عند
+  التعارض (منها العلامة: أحدث قيمة صحيحة تكسب)
 - `.github/workflows/check-feeds.yml` — الفحص 3 مرات يومياً + النشر
 - `.github/workflows/bot-poll.yml` — الرد على أوامر البوت كل 5 دقايق
+- `.github/workflows/poll-watchdog.yml` — إحياء سلسلة الـ poll
+  وتعويض نافذة فحص فاتت
 - `.github/workflows/weekly-maintenance.yml` — صيانة أسبوعية
   (كل أحد 07:00 UTC): تقليم `seen.json` + تحديث `## Status`
+- `.github/workflows/ci.yml` — اختبارات + shellcheck + actionlint
+  على كل push
+- `requirements.txt` — اعتماديات الاختبارات (pyyaml, Pillow)
+- `tests.py` — مجموعة الاختبارات (من غير أي سحب حي: صفحات
+  القوائم من فيكسچر محفوظ، وصور الأغلفة مولّدة محلياً)
 
 ## الإعداد (Secrets) — مطلوبة عشان يشتغل حي
 
@@ -131,3 +154,39 @@ python3 bot.py --poll               # جولة واحدة من الرد على �
 - لو القسم رجّع 0 عناصر، المولّد بيسيب ملف الـ XML القديم زي ما هو
   — فيد فاضي ميمسحش القديم أبداً.
 - توقيت cron في GitHub Actions ممكن يتأخر دقايق وقت الزحمة.
+
+## التشغيل التلقائي — حدود معروفة
+
+- **تكرار رسالة بعد قبولها (M2 — غير قابل للإزالة):** لو تليجرام
+  قبل رسالة وبعدها الـ runner مات قبل ما يدفع الحالة، التشغيل
+  الجاي ممكن يبعتها تاني. ده مقبول تحت قاعدة post-all (كل فحص
+  بيبعت كل العناصر الحالية أصلاً)، ومفيش تصميم علامات يلغي
+  الفجوة دي لأن قبول تليجرام ودفع الـ commit مينفعش يبقوا عملية
+  ذرّية واحدة.
+- **توقيت القاهرة الصيفي:** النوافذ ثابتة بتوقيت UTC (06:00 و
+  08:30 و 18:00). مصر بتطبّق التوقيت الصيفي تقريباً من أبريل
+  لأكتوبر، فـ "08:00 و 10:30 و 20:00 بتوقيت القاهرة" صح في
+  الشتاء بس — في الصيف الفحوصات بتنزل 09:00 و 11:30 و 21:00
+  بتوقيت القاهرة.
+- **قاعدة الـ 60 يوم:** GitHub بيعطّل الـ workflows المجدولة
+  تلقائياً في ريبو عام بعد 60 يوم من غير أي نشاط على الريبو؛
+  GitHub مش معرّف "النشاط" إيه، فدفعات الـ state-commit اليومية
+  بتاعة البوت المفروض تحافظ على الجدولة شغالة، بس ده مش ضمان
+  موثّق — راجع حالة الـ workflow دورياً بالأمر
+  `gh api repos/.../actions/workflows/<file> --jq .state`
+  (`disabled_inactivity` معناها إن القاعدة دي اشتغلت) وأعد
+  تفعيله بـ `gh workflow enable`. المصدر:
+  https://docs.github.com/en/actions/how-tos/manage-workflow-runs/disable-and-enable-workflows
+
+## تشغيل الاختبارات
+
+```sh
+pip install -r requirements.txt
+python3 tests.py
+```
+
+المجموعة hermetic: مفيش سحب حي لأي موقع — صفحات القوائم من
+فيكسچر محفوظ (`comss-club-dec.html`)، وصفحات الأخبار بتفشل فوراً
+(والـ enrichers بيتعاملوا مع ده)، وصور الأغلفة مولّدة محلياً.
+الـ CI (`.github/workflows/ci.yml`) بيشغّل المجموعة + shellcheck
++ actionlint على كل push.

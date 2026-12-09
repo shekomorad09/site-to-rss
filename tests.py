@@ -15,7 +15,9 @@ tests, and the live seen.json would pollute seen tests.
 Tests:
   T1  py_compile on generate_feed.py and bot.py
   T2  refactored comss regen == current comss-club.xml (ignoring
-      lastBuildDate) — same 15 items, titles, links, descriptions
+      lastBuildDate) — same recent items (day filter, 9 Dec 2026):
+      frozen today 2026-12-08 keeps the 2 items from 8 Dec + the 3
+      from 7 Dec, titles/links/descriptions in fixture order
   T3  generic parser on saved comss list page -> same 15 items
   T4  RSS/Atom autodetect + parse (sample feeds + <link> discovery)
   T5  bot commands with mocked API (/start register + ignore others,
@@ -24,7 +26,8 @@ Tests:
   T6  template rendering + 1024-char caption / 4096-char message caps
   T7  check_and_post: every check posts all current items (seen is
       record-only since 8 Dec 2026), seen.json updated, second run
-      re-posts all 15
+      re-posts all 5 (frozen today 2026-12-08: 2 from 8 Dec + 3
+      from 7 Dec)
   T8  photo_bytes_for downloads + converts a real cover to JPEG <=1280
   T9  /check verdicts: direct feed, discovered feed, generic page,
       zero items, missing URL
@@ -36,8 +39,9 @@ Tests:
   T12 seen is record-only now (no-repeat rule deleted 8 Dec 2026):
       item_keys still = guid + canonical link, /add still seeds current
       items BEFORE the trial, but every check re-posts all current
-      items — seeded or already-seen; live miraxd case: all 15 post
-      against comss-club seen URLs, and all 15 get recorded
+      items — seeded or already-seen; live miraxd case: only the 2
+      recent (7 Dec) items post against comss-club seen URLs, and
+      both get recorded
   T13 giveaway adapter: parse the daily card fixture into exactly 1
       item (title/link/date/image/price), fetch_items routes the
       giveaway adapter, repeat fetch returns the same card and a
@@ -75,6 +79,12 @@ Tests:
       cap, atomic save_json, build_feed validates before writing,
       normalize_date rejects bad dates, watchdog YAML, /status unique
       count, check_url 4-tuples
+  T17 watchdog + push-state + workflow structure (see the T17 section)
+  T18 day filter (9 Dec 2026, frozen today 2026-12-09): today kept,
+      yesterday kept, 2 days ago dropped, future-dated dropped,
+      undated dropped; the miraxd mirror entry is gone from
+      sources.json; Cairo-boundary check (00:30 Cairo = 22:30 UTC
+      the day before still counts as the Cairo day)
 """
 import json
 import os
@@ -84,6 +94,7 @@ import shutil
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
+from datetime import date
 from pathlib import Path
 from urllib.error import URLError
 
@@ -159,10 +170,14 @@ except Exception as e:
     check("T1 py_compile", False, str(e))
 
 # ------------------------------------------------------------------ T2
+# Day filter (9 Dec 2026): regen keeps only today + yesterday. The
+# fixture spans 2026-12-02..08, so frozen today 2026-12-08 keeps the
+# 2 items from 8 Dec + the 3 from 7 Dec = 5, in fixture order.
+T2_TODAY = date(2026, 12, 8)
 orig = open(os.path.join(TMP, "comss-club.xml"), encoding="utf-8").read()
 sources = gf.load_sources(os.path.join(TMP, "sources.json"))
 regen_path = os.path.join(TMP, "comss-regen.xml")
-items = gf.build_feed("comss-club", regen_path, sources)
+items = gf.build_feed("comss-club", regen_path, sources, today=T2_TODAY)
 regen = open(regen_path, encoding="utf-8").read()
 # Hermetic oracle (T17h): the SAVED list-page fixture, parsed with the
 # same parser build_feed uses — not the shipped comss-club.xml. The
@@ -170,10 +185,13 @@ regen = open(regen_path, encoding="utf-8").read()
 # item order (the XML starts with Power Automate, the HTML with Wise
 # Care 365), so byte-identity against the XML is a live property, not
 # a hermetic one; what the hermetic test proves is that regen from the
-# fixture reproduces the fixture's own 15 items, in order, as valid XML.
+# fixture reproduces the fixture's own recent items, in order, as
+# valid XML. The day filter applies to the oracle too: only the 5
+# items dated 2026-12-08 or 2026-12-07 survive.
 fixture_html = open(os.path.join(TMP, "comss-club-dec.html"),
                     encoding="cp1251").read()
 fixture_items = gf.parse_comss_list(fixture_html, "https://www.comss.ru/")
+fixture_recent = gf.filter_recent_items(fixture_items, today=T2_TODAY)
 
 
 def strip_builddate(xml):
@@ -187,22 +205,23 @@ def strip_builddate(xml):
                   r'<enclosure \1length="X"', xml)
 
 
-check("T2a regen 15 items", len(items) == 15, f"got {len(items)}")
-check("T2b regen XML valid, 15 items, same titles/links as the HTML fixture",
+check("T2a regen 5 recent items (2 from 8 Dec + 3 from 7 Dec)",
+      len(items) == 5, f"got {len(items)}")
+check("T2b regen XML valid, 5 items, same titles/links as the HTML fixture",
       ET.fromstring(regen) is not None
       and len(ET.parse(regen_path).getroot().find("channel")
-              .findall("item")) == 15
+              .findall("item")) == 5
       and [i["title"] for i in items]
-      == [i["title"] for i in fixture_items]
+      == [i["title"] for i in fixture_recent]
       and [i["link"] for i in items]
-      == [i["link"] for i in fixture_items],
+      == [i["link"] for i in fixture_recent],
       f"first: {items[0]['title'][:40] if items else '-'}")
-t_orig = [i["title"] for i in fixture_items]
+t_orig = [i["title"] for i in fixture_recent]
 t_regen = [i.findtext("title") for i in
            ET.parse(regen_path).getroot().find("channel").findall("item")]
 check("T2c same titles in order as the HTML fixture", t_orig == t_regen,
       f"first: {t_regen[0][:40] if t_regen else '-'}")
-l_orig = [i["link"] for i in fixture_items]
+l_orig = [i["link"] for i in fixture_recent]
 l_regen = [i.findtext("link") for i in
            ET.parse(regen_path).getroot().find("channel").findall("item")]
 check("T2d same links in order as the HTML fixture", l_orig == l_regen)
@@ -222,6 +241,22 @@ check("T3c generic links == comss links",
       [i["link"] for i in comss_items])
 
 # ------------------------------------------------------------------ T4
+# Day filter (9 Dec 2026): parse_feed_xml keeps only today +
+# yesterday. The sample feed is dated 2026-12-06/07, so frozen today
+# 2026-12-07 keeps both items. The same freeze is installed as the
+# hermetic Cairo clock (gf.cairo_today) for the bot-driven paths
+# below (/check in T9 parses feeds through check_url, which takes no
+# today argument — the frozen clock is the only hermetic route there).
+# Generic-HTML paths are unfiltered, so T5/T10 are unaffected.
+T4_TODAY = date(2026, 12, 7)
+_REAL_CAIRO_TODAY = gf.cairo_today
+
+
+def _freeze_cairo(day):
+    gf.cairo_today = lambda now=None: day
+
+
+_freeze_cairo(T4_TODAY)
 rss_sample = """<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0"><channel><title>Test</title>
 <item><title>First Post</title><link>https://example.com/1</link>
@@ -232,7 +267,8 @@ rss_sample = """<?xml version="1.0" encoding="UTF-8"?>
 <description>Body two</description>
 <enclosure url="https://example.com/img.jpg" type="image/jpeg" length="123"/>
 </item></channel></rss>"""
-feed_items = gf.parse_feed_xml(rss_sample, "https://example.com/")
+feed_items = gf.parse_feed_xml(rss_sample, "https://example.com/",
+                               today=T4_TODAY)
 check("T4a parse RSS sample: 2 items",
       len(feed_items) == 2, f"got {len(feed_items)}")
 check("T4b RSS title/link/date/image",
@@ -247,7 +283,8 @@ atom_sample = """<?xml version="1.0" encoding="utf-8"?>
 <link rel="alternate" href="https://example.com/a1"/>
 <updated>2026-12-07T08:00:00Z</updated>
 <summary>Atom body</summary></entry></feed>"""
-atom_items = gf.parse_feed_xml(atom_sample, "https://example.com/")
+atom_items = gf.parse_feed_xml(atom_sample, "https://example.com/",
+                               today=T4_TODAY)
 check("T4c parse Atom sample",
       len(atom_items) == 1 and atom_items[0]["title"] == "Atom Post"
       and atom_items[0]["link"] == "https://example.com/a1"
@@ -503,27 +540,31 @@ b2 = botmod.Bot(api2, env={"TELEGRAM_CHAT_ID": "111"})
 # عناصر جديدة. لازم تكون روابط الـ HTML مش الـ XML، لأن التجديد
 # الـ hermetic بيبني من الـ HTML — لو البذرة من الـ XML، الاتحاد
 # بين المجموعتين (روابط مختلفة) بيكبّر العدد عن 15.
-# الفحص دلوقتي بيبعت الـ 15 كلهم رغم إن 14 متسجلة (seen سجل فقط).
+# الفحص دلوقتي بيبعت الـ 5 الحديثة بس (اليوم + أمس بتاريخ القاهرة
+# المجمّد 2026-12-08: 2 من 8 ديسمبر + 3 من 7 ديسمبر) رغم إن 14
+# متسجلة (seen سجل فقط).
 fixture_guids = [i["link"] for i in fixture_items]
 b2.seen["guids"] = fixture_guids[1:]
 botmod.save_json("seen.json", b2.seen)
+_freeze_cairo(T2_TODAY)
 posted = b2.check_and_post()
-check("T7a check posts all 15 current items despite 14 recorded",
-      posted == 15, f"posted={posted}")
+check("T7a check posts all 5 recent items despite 14 recorded",
+      posted == 5, f"posted={posted}")
 photos = [s for s in api2.sent if s[0] == "photo_file"]
 # The newest title here comes from the HTML fixture (T2's oracle),
 # not the shipped XML — hermetic regen follows the fixture's order.
-check("T7b all 15 posted via uploaded photo file (JPEG, with title)",
-      len(photos) == 15 and all(p[2][:3] == b"\xff\xd8\xff"
+check("T7b all 5 posted via uploaded photo file (JPEG, with title)",
+      len(photos) == 5 and all(p[2][:3] == b"\xff\xd8\xff"
                                 for p in photos)
       and any(fixture_items[0]["title"] in p[3] for p in photos),
       f"photos={len(photos)}")
 seen_after = json.load(open(os.path.join(TMP, "seen.json"),
                             encoding="utf-8"))["guids"]
+# 14 seeded + the newest link (first of the 5 posted) = 15 guids.
 check("T7c seen.json back to 15 guids", len(seen_after) == 15,
       f"got {len(seen_after)}")
 posted2 = b2.check_and_post()
-check("T7d second check re-posts all 15", posted2 == 15,
+check("T7d second check re-posts all 5", posted2 == 5,
       f"posted={posted2}")
 
 # ------------------------------------------------------------------ T8
@@ -677,18 +718,22 @@ check("T12b item_keys = guid + canonical link (or link only)",
       and botmod.item_keys({"link": "https://example.com/1"}) ==
       {"https://example.com/1"})
 
-# الحالة الحيّة: فيد miraxd-max (15 عنصراً) مقابل seen.json في الريبو
-# وقت التنفيذ (17 رابط comss) — كل الروابط مبعوتة أصلاً، ولا معرّف
+# الحالة الحيّة: فيد miraxd-max (15 عنصراً، منها 2 حديثان بتاريخ
+# 7 ديسمبر — الباقي أقدم من أمس) مقابل seen.json في الريبو وقت
+# التنفيذ (17 رابط comss) — كل الروابط مبعوتة أصلاً، ولا معرّف
 # واحد (comss-N) موجود في seen: مطابقة المعرّف وحدها تفوّت الـ 15.
 REPO_SEEN = {f"https://www.comss.ru/page.php?id={i}" for i in (
     10781, 12868, 13921, 15503, 15769, 16158, 16682, 18193, 21885,
     22183, 23141, 23226, 5230, 5232, 6791, 6922, 7968)}
 miraxd_text = open(os.path.join(TMP, "miraxd-club.xml"),
                    encoding="utf-8").read()
+# Day filter (9 Dec 2026): frozen today 2026-12-08 keeps only the
+# 2 items dated 2026-12-07 (yesterday); the 13 older ones drop.
 miraxd_items = gf.parse_feed_xml(miraxd_text,
-                                 "https://miraxd-max.github.io/")
-# الحالة الحيّة: كل الـ 15 رابطاً في seen أصلاً — الفحص دلوقتي
-# بيبعت الـ 15 كلهم برضه (مفيش استبعاد)، وبيسجّل مفاتيحهم.
+                                 "https://miraxd-max.github.io/",
+                                 today=T2_TODAY)
+# الحالة الحيّة: كل الروابط في seen أصلاً — الفحص دلوقتي
+# بيبعت الـ 2 الحديثين برضه (مفيش استبعاد)، وبيسجّل مفاتيحهم.
 _srcs_mx = json.load(open(os.path.join(TMP, "sources.json"),
                           encoding="utf-8"))
 _srcs_mx["miraxd"] = {"adapter": "rss",
@@ -718,8 +763,8 @@ try:
 finally:
     gf.build_feed = _orig_build_mx
     botmod.photo_bytes_for = _orig_pbf_mx
-check("T12c live miraxd feed: all 15 post despite seen links",
-      len(miraxd_items) == 15 and posted_mx == 15,
+check("T12c live miraxd feed: only the 2 recent (7 Dec) post despite seen links",
+      len(miraxd_items) == 2 and posted_mx == 2,
       f"items={len(miraxd_items)} posted={posted_mx}")
 check("T12d check records every miraxd key (guid + link)",
       all(k in _seen_mx for it in miraxd_items
@@ -1712,6 +1757,9 @@ check("T16f first target ok, second fails: no duplicate to first, "
 # (g) add another section on the same host -> the section-specific
 # adapter is selected (comss list.php?c=soft -> adapter comss) and
 # the REQUESTED list_url is preserved (not the club URL).
+# Day filter (9 Dec 2026): frozen today 2026-12-08 keeps the 5
+# recent fixture items (2 from 8 Dec + 3 from 7 Dec), not all 15.
+_freeze_cairo(T2_TODAY)
 COMSS_SRC = {"adapter": "comss", "base": "https://www.comss.ru/",
              "channel_title": "COMSS", "channel_link": "https://www.comss.ru/list.php?c=club",
              "channel_desc": "COMSS", "language": "ru",
@@ -1745,7 +1793,7 @@ finally:
     gf.fetch = _prev_fetch_g
     botmod.photo_bytes_for = _orig_pbf_g
 check("T16g same-host section: comss adapter + requested list_url kept",
-      len(_g_items) == 15 and _g_how == "custom-adapter"
+      len(_g_items) == 5 and _g_how == "custom-adapter"
       and _g_ad == "comss"
       and _g_feed == "https://www.comss.ru/list.php?c=soft"
       and _srcs_g.get("soft-section", {}).get("adapter") == "comss"
@@ -2102,7 +2150,7 @@ _orig_fi_q = gf.fetch_items
 _orig_fs_q = gf.ET.fromstring
 
 
-def _fi_q(key, src):
+def _fi_q(key, src, today=None):
     return ([{"title": "Q item", "link": "https://q.example.com/1",
               "date": "2026-12-07", "views": "", "short_desc": "d",
               "desc": "d", "image": ""}], "generic-html")
@@ -2126,7 +2174,7 @@ check("T16q1 build_feed validates before writing: corrupt XML never "
       f"raised={_q_raised}")
 
 
-def _fi_q2(key, src):
+def _fi_q2(key, src, today=None):
     return ([{"title": "Bad Date", "link": "https://example.com/bad",
               "date": "2026-13-40", "views": "", "short_desc": "d",
               "desc": "d", "image": ""}], "generic-html")
@@ -2206,6 +2254,9 @@ check("T16t /status counts UNIQUE seen + shows last attempt + failures",
       and "تحديثات فاشلة مسجلة: 1" in _st, _st)
 
 # (u) check_url 4-tuples for the plain paths (rss-feed / generic-html).
+# Day filter (9 Dec 2026): the sample feed is dated 2026-12-06/07,
+# so the frozen clock goes back to 2026-12-07 for the rss-feed leg.
+_freeze_cairo(T4_TODAY)
 api_u = FakeAPI()
 b_u = botmod.Bot(api_u, env={})
 _u_items, _u_how, _u_feed, _u_ad = b_u.check_url(
@@ -3021,6 +3072,70 @@ check("T17p4 CI workflow + requirements.txt (pyyaml, Pillow) exist",
       os.path.exists(os.path.join(
           SRC, ".github", "workflows", "ci.yml"))
       and "pyyaml" in _req and "Pillow" in _req)
+
+# ------------------------------------------------------------------ T18
+# Day filter (9 Dec 2026): only today + yesterday survive, in both
+# the comss path (fetch_items) and the feed path (parse_feed_xml);
+# the miraxd mirror source is gone from sources.json.
+from datetime import datetime as _dt18, timezone as _tz18
+
+T18_TODAY = date(2026, 12, 9)
+
+
+def _t18_item(day):
+    return {"link": f"https://example.com/{day or 'nodate'}",
+            "title": f"Item {day}", "date": day or "",
+            "views": "", "short_desc": "x"}
+
+
+_t18_items = [_t18_item("2026-12-09"), _t18_item("2026-12-08"),
+              _t18_item("2026-12-07"), _t18_item("2026-12-10"),
+              _t18_item(None)]
+_t18_kept = gf.filter_recent_items(_t18_items, today=T18_TODAY)
+check("T18a filter keeps today + yesterday only",
+      [i["date"] for i in _t18_kept] == ["2026-12-09", "2026-12-08"],
+      str([i["date"] for i in _t18_kept]))
+check("T18b filter drops 2-days-ago, future-dated and undated",
+      len(_t18_kept) == 2
+      and all(i["date"] not in ("2026-12-07", "2026-12-10", "")
+              for i in _t18_kept))
+# Cairo boundary: 00:30 in Cairo on 9 Dec is 22:30 UTC on 8 Dec —
+# the Cairo calendar day is still 9 Dec, so a 9 Dec item is kept.
+# (Uses the saved REAL cairo_today: the suite froze gf.cairo_today
+# for T4–T16u, so the module attribute ignores its argument here.)
+check("T18c cairo_today at 00:30 Cairo = 2026-12-09",
+      _REAL_CAIRO_TODAY(_dt18(2026, 12, 8, 22, 30, tzinfo=_tz18.utc))
+      == date(2026, 12, 9))
+check("T18d item dated 2026-12-09 kept at the Cairo boundary",
+      gf.filter_recent_items(
+          [_t18_item("2026-12-09")],
+          today=_REAL_CAIRO_TODAY(
+              _dt18(2026, 12, 8, 22, 30, tzinfo=_tz18.utc)))
+      != [])
+# Feed path: the same window applies inside parse_feed_xml.
+_t18_feed = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>T18</title>
+<item><title>Today</title><link>https://example.com/today</link>
+<pubDate>Wed, 09 Dec 2026 08:00:00 GMT</pubDate></item>
+<item><title>Yesterday</title><link>https://example.com/yday</link>
+<pubDate>Tue, 08 Dec 2026 08:00:00 GMT</pubDate></item>
+<item><title>Old</title><link>https://example.com/old</link>
+<pubDate>Mon, 07 Dec 2026 08:00:00 GMT</pubDate></item>
+</channel></rss>"""
+_t18_parsed = gf.parse_feed_xml(_t18_feed, "https://example.com/",
+                                today=T18_TODAY)
+check("T18e parse_feed_xml keeps today + yesterday, drops older",
+      [i["title"] for i in _t18_parsed] == ["Today", "Yesterday"],
+      str([i["title"] for i in _t18_parsed]))
+# Mirror removal: the "source" entry is gone from sources.json.
+_t18_srcs = json.load(open(os.path.join(SRC, "sources.json"),
+                           encoding="utf-8"))
+check("T18f mirror source removed from sources.json",
+      "source" not in _t18_srcs
+      and set(_t18_srcs) == {"comss-club", "giveaway-day"},
+      str(sorted(_t18_srcs)))
+# Restore the real Cairo clock (the suite froze it for T4–T16u).
+gf.cairo_today = _REAL_CAIRO_TODAY
 
 botmod.PACE_SECONDS = 1.0  # restore
 

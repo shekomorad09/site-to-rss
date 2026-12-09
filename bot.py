@@ -13,14 +13,19 @@ Stdlib only — raw Telegram Bot API calls via urllib, no python-telegram-bot.
 Usage:
     python3 bot.py --poll    # one getUpdates round (no long polling)
     python3 bot.py --check   # regenerate feeds + post all current items
-    python3 bot.py --poll-loop  # long-poll loop (Phase B, PREPARE ONLY:
-                             # nothing invokes it yet — bot-poll.yml still
-                             # runs --poll; started by hand / systemd on
-                             # the VM, never in Actions, never alongside
-                             # another poller on the same token)
+    python3 bot.py --poll-loop  # long-poll loop (chained 6h runs,
+                             # 9 Dec 2026: invoked ONLY by the dormant
+                             # bot-poll-loop.yml workflow — workflow_
+                             # dispatch only, no schedule — never
+                             # alongside another poller on the same token)
+                             # optional bound: --max-minutes 330
 
 Env:
     TELEGRAM_BOT_TOKEN  — bot token (GitHub secret; never in code/logs)
+    TELEGRAM_API_BASE_URL — trial ONLY: override the Telegram API base
+                          (default https://api.telegram.org) to point
+                          the loop at a local stub server; unset in
+                          production
     TELEGRAM_CHAT_ID    — DM chat id to notify (GitHub secret)
     BOT_STATE_FILE      — --poll-loop ONLY: local offset-state file on
                           the host (default bot-state.local.json, never
@@ -42,7 +47,8 @@ State files (in the repo, committed by the workflows):
                       + pending button-flow input (per chat)
                       + failed_updates dead-letter list + pending_cleared
                       (Actions --poll/--check ONLY; the loop never
-                      writes this file — see BOT_STATE_FILE above)
+                      writes this file directly — the chained workflow
+                      syncs the local file into it, see BOT_STATE_FILE)
     bot-state.local.json — same shape, on the host only (gitignored):
                       the --poll-loop offset state. Never committed.
     adapter-requests.json — custom-adapter requests from the 🔧 button
@@ -52,7 +58,9 @@ State files (in the repo, committed by the workflows):
 import json
 import os
 import re
+import signal
 import sys
+import threading
 import time
 import html as htmlmod
 from datetime import datetime, timezone
@@ -112,8 +120,10 @@ MENU_TEXT = "القايمة الرئيسية — اختار 👇"
 
 # ------------------------------------------------- Phase B: long polling
 # Long-poll loop settings (Claude arbitration, 9 Dec 2026, point 3).
-# DORMANT: nothing in this repo invokes poll_loop() yet — bot-poll.yml
-# still runs one-shot --poll, and --poll/--check behaviour is unchanged.
+# The loop is invoked ONLY by .github/workflows/bot-poll-loop.yml, which
+# is DORMANT (workflow_dispatch only, no schedule) until cutover —
+# bot-poll.yml still runs one-shot --poll, and --poll/--check behaviour
+# is unchanged.
 POLL_LOOP_TIMEOUT = 30           # getUpdates long-poll timeout (seconds)
 POLL_LOOP_ERROR_SLEEP_SECONDS = 30  # pause after a failed fetch round
 
@@ -166,7 +176,15 @@ class BotAPI:
     """Minimal raw Telegram Bot API client (JSON POSTs only)."""
 
     def __init__(self, token):
-        self.base = f"https://api.telegram.org/bot{token}"
+        # Trial override (chaining, 9 Dec 2026): TELEGRAM_API_BASE_URL
+        # points the client at a local stub instead of api.telegram.org,
+        # so the chained-loop trial never touches the real Telegram API.
+        # Unset = production behaviour, byte-identical.
+        api_base = os.environ.get("TELEGRAM_API_BASE_URL", "").strip()
+        if api_base:
+            self.base = f"{api_base.rstrip('/')}/bot{token}"
+        else:
+            self.base = f"https://api.telegram.org/bot{token}"
 
     def call(self, method, params):
         data = json.dumps(params).encode("utf-8")
@@ -1276,24 +1294,28 @@ class Bot:
                  if self.poll_failures else ""))
         return n
 
-    def poll_loop(self, max_rounds=None):
-        """Long-poll loop (Phase B, PREPARE ONLY).
+    def poll_loop(self, max_rounds=None, max_minutes=None):
+        """Long-poll loop (Phase B, chained 6h runs since 9 Dec 2026).
 
         Loops getUpdates(timeout=30), handles each update, then
         persists the offset — the latency fix from Claude's 9 Dec 2026
-        arbitration (point 3). DORMANT: nothing invokes it yet.
-        bot-poll.yml still runs one-shot --poll; this is started by
-        hand (or as a systemd service with Restart=always) on the VM,
-        never in Actions, and never alongside another poller on the
-        same token.
+        arbitration (point 3). Invoked ONLY by the dormant
+        bot-poll-loop.yml workflow (workflow_dispatch, no schedule);
+        bot-poll.yml still runs one-shot --poll.
 
         max_rounds caps the loop for tests (None = run forever).
-        A failed fetch round is logged and retried after
-        POLL_LOOP_ERROR_SLEEP_SECONDS instead of killing the loop;
-        Ctrl-C ends it cleanly (the offset is already persisted after
-        every handled update, so nothing is lost). A SIGTERM just
-        stops the process; same guarantee. Returns the number of
-        updates handled.
+        max_minutes caps wall-clock time (None = no bound): the chained
+        workflow passes 330 so the loop exits on its own well before
+        the 360-minute job timeout, leaving time for the final state
+        sync + chain dispatch. max_minutes=0 stops before the first
+        round. A failed fetch round is logged and retried after
+        POLL_LOOP_ERROR_SLEEP_SECONDS instead of killing the loop.
+        SIGTERM/SIGINT set a stop flag (main thread only): the loop
+        finishes the current round — one long-poll of at most 30 s —
+        and exits cleanly; the offset is already persisted after every
+        handled update, so nothing is lost. Ctrl-C ends it cleanly the
+        same way when no handler could be installed. Returns the
+        number of updates handled.
         """
         if self.api is None:
             print("TELEGRAM_BOT_TOKEN not set — poll loop skipped")
@@ -1301,10 +1323,40 @@ class Bot:
         self.poll_failures = 0
         total = 0
         rounds = 0
+        started = time.monotonic()
+        stop = {"flag": False}
+
+        def _request_stop(signum, frame):
+            print(f"poll-loop: signal {signum} received, stopping "
+                  f"after the current round")
+            stop["flag"] = True
+
+        # Install the trap only in the main thread (signal.signal
+        # raises ValueError elsewhere); previous handlers are restored
+        # in the finally below.
+        prev_handlers = {}
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                try:
+                    prev_handlers[sig] = signal.signal(sig, _request_stop)
+                except (ValueError, OSError):
+                    pass
         print(f"poll-loop: starting (timeout={POLL_LOOP_TIMEOUT}s, "
-              f"state={self._state_path()})")
+              f"state={self._state_path()}"
+              + (f", max_minutes={max_minutes}" if max_minutes is not None
+                 else "") + ")")
         try:
             while True:
+                if stop["flag"]:
+                    print(f"poll-loop: stopped by signal after "
+                          f"{total} updates handled")
+                    return total
+                if (max_minutes is not None
+                        and time.monotonic() - started
+                        >= max_minutes * 60):
+                    print(f"poll-loop: stopping after {max_minutes} "
+                          f"minute(s), {total} updates handled")
+                    return total
                 offset = self.state.get("offset", 0)
                 try:
                     updates = self.api.get_updates(offset,
@@ -1332,6 +1384,12 @@ class Bot:
         except KeyboardInterrupt:
             print(f"poll-loop: interrupted after {total} updates handled")
             return total
+        finally:
+            for sig, prev in prev_handlers.items():
+                try:
+                    signal.signal(sig, prev)
+                except (ValueError, OSError):
+                    pass
 
     def _backfill_seen_at(self):
         """seen.json v2: legacy guids with no seen_at get backfilled
@@ -1485,10 +1543,26 @@ def main():
                   f"{', '.join(bot.check_failures)}")
             sys.exit(1)
     elif mode == "--poll-loop":
-        # Phase B, PREPARE ONLY — dormant: no workflow invokes this.
-        # Local-file state only (never the git-tracked bot-state.json).
+        # Chained 6h loop (9 Dec 2026): invoked ONLY by the dormant
+        # bot-poll-loop.yml workflow (workflow_dispatch, no schedule).
+        # Local-file state only (never the git-tracked bot-state.json);
+        # the workflow seeds it from bot-state.json at start and syncs
+        # it back every 15 min + on exit. Optional bound:
+        #   python3 bot.py --poll-loop --max-minutes 330
+        max_minutes = None
+        _args = sys.argv[2:]
+        if "--max-minutes" in _args:
+            _idx = _args.index("--max-minutes")
+            try:
+                max_minutes = float(_args[_idx + 1])
+            except (IndexError, ValueError):
+                print("poll-loop: --max-minutes needs a number")
+                sys.exit(2)
+            if max_minutes < 0:
+                print("poll-loop: --max-minutes must be >= 0")
+                sys.exit(2)
         bot = Bot(api, state_file=resolve_loop_state_file())
-        bot.poll_loop()
+        bot.poll_loop(max_minutes=max_minutes)
     else:
         print(__doc__)
         sys.exit(2)

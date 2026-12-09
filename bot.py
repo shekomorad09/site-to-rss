@@ -428,6 +428,8 @@ class Bot:
                                 "last_check": None, "last_poll": None})
         self.requests = load_json("adapter-requests.json", [])
         self.check_failures = []  # source keys whose build failed (9e)
+        # + "telegram-token" / "telegram-target" / "telegram" (M1):
+        # delivery/config failures that must also fail the check.
         self.poll_failures = 0    # updates that raised in poll() (10)
 
     # -- access ------------------------------------------------------
@@ -1155,8 +1157,9 @@ class Bot:
         loses the item, and a success to one chat is never repeated
         within the same delivery. Returns the number of posted
         items. Never marks items seen unless they were actually
-        delivered (or there is nowhere to send them to yet — then they
-        stay unrecorded for the next run)."""
+        delivered (or there is nowhere to send them to yet — then the
+        check is a FATAL failure (M1): items stay unrecorded for the
+        next run and last_check does not advance)."""
         self.check_failures = []
         sources = gf.load_sources()
         self.sources = sources
@@ -1172,11 +1175,17 @@ class Bot:
                 targets.append(c)
         can_post = self.api is not None and bool(targets)
         if self.api is None:
-            print("TELEGRAM_BOT_TOKEN not set — feeds regenerate, "
-                  "posting skipped")
+            # M1 (9 Dec 2026): a check with no token cannot deliver
+            # anything — a completion marker must never call it a
+            # success, so this is a fatal check failure, not a skip.
+            self.check_failures.append("telegram-token")
+            print("TELEGRAM_BOT_TOKEN not set — FATAL check failure: "
+                  "feeds regenerate, posting skipped")
         elif not targets:
-            print("no target chat yet (no /start) — feeds regenerate, "
-                  "posting skipped")
+            # M1: same — no target chat means nothing can be delivered.
+            self.check_failures.append("telegram-target")
+            print("no target chat yet (no /start) — FATAL check failure: "
+                  "feeds regenerate, posting skipped")
         self._backfill_seen_at()
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         # seen يحوي معرّفات قديمة (روابط خام) وجديدة (معرّفات + روابط
@@ -1225,6 +1234,15 @@ class Bot:
                     except Exception as e:
                         print(f"  ! post failed {it['link']} "
                               f"-> {chat_id}: {e}")
+                        # M1: a failed intended send is a check failure
+                        # (nonzero exit, last_check NOT advanced) so a
+                        # completion marker never calls this window
+                        # done. One entry per check — the log line above
+                        # carries the item/chat detail. A text fallback
+                        # that SUCCEEDS is not a failure: post_item
+                        # only raises when every delivery route failed.
+                        if "telegram" not in self.check_failures:
+                            self.check_failures.append("telegram")
                         continue
                     if status == "text_fallback":
                         text_fallbacks += 1
@@ -1265,7 +1283,7 @@ def main():
     elif mode == "--check":
         bot.check_and_post()
         if bot.check_failures:
-            print(f"check: {len(bot.check_failures)} source(s) failed: "
+            print(f"check: {len(bot.check_failures)} check failure(s): "
                   f"{', '.join(bot.check_failures)}")
             sys.exit(1)
     else:

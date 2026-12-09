@@ -4,6 +4,19 @@
   ],
   "last_check": "2026-12-09T08:32:23Z",
   "last_check_attempt": "2026-12-09T08:32:23Z",
-  "last_poll": "2026-12-09T11:48:43Z",
-  "offset": 260279748
+  "last_poll": "2026-12-09T11:53:00Z",
+  "offset": 260279750,
+  "update_gaps": [
+    {
+      "allowed_updates": null,
+      "at": "2026-12-09T11:52:59Z",
+      "first_fetched": 260279749,
+      "gap": 1,
+      "missing": [
+        260279748,
+        260279748
+      ],
+      "run_id": "48295848925"
+    }
+  ]
 }

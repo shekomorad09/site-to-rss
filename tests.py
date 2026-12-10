@@ -2469,7 +2469,10 @@ check("T16s2 watchdog: 20-min threshold + loop-run guard + rescue "
       and '"$OLDEST_MIN" -gt 400' in _wd_raw
       and "gh workflow run bot-poll-loop.yml" in _wd_raw
       and "-f mode=live -f max_minutes=330 -f chain_budget=-1" in _wd_raw
-      and "bot-poll.yml" not in _wd_raw)
+      and "bot-poll.yml" not in _wd_raw
+      # actionlint runs shellcheck on the run block: no unquoted
+      # word-splitting (SC2086 killed CI run 48438217239 once).
+      and "set -- $PARSED" not in _wd_raw)
 
 # (t) /status counts UNIQUE seen items (canonicalised) and shows
 # last_check_attempt / failed_updates count when present.

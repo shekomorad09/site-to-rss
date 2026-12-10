@@ -86,7 +86,18 @@ jobs:
                     if r.get("status") in ("in_progress", "queued")]
           oldest = -1
           for r in active:
-              a = age(r.get("created_at") or "")
+              # Q5 (Claude, 10 Dec 2026): age an in_progress run
+              # from run_started_at, not created_at — the age of
+              # a queued run must not include queue time. A queued
+              # run ages from created_at (queue time counts: a
+              # successor stuck in queue is itself wedged). Fall
+              # back to created_at when run_started_at is absent.
+              if r.get("status") == "in_progress":
+                  a = age(r.get("run_started_at") or "")
+                  if a < 0:
+                      a = age(r.get("created_at") or "")
+              else:
+                  a = age(r.get("created_at") or "")
               if a >= 0 and (oldest < 0 or a > oldest):
                   oldest = a
           latest_status = runs[0].get("status") if runs else "none"
@@ -107,7 +118,7 @@ jobs:
           if [ "$LIST_OK" = "0" ]; then
             echo "Watchdog: could not list bot-poll-loop runs. AGE=$AGE_MIN ACTIVE=unknown LAST_END_MIN=unknown"
             if [ "$AGE_MIN" -ge 20 ]; then
-              echo "::warning::Watchdog: run list unknown + last_poll stale — dispatching rescue."
+              echo "::warning::runs list unavailable, rescuing on stale last_poll"
             else
               echo "::warning::Watchdog: run list unknown + no last_poll signal — doing nothing, retry next tick."
               exit 0
@@ -148,7 +159,11 @@ jobs:
           echo "::error::Watchdog failed to dispatch bot-poll-loop.yml after 3 attempts."
           exit 1
       - name: Catch up a missed check window
-        # A2: بيرجع أحدث نافذة فحص فاتت بس (عمرها ≤ ~6 ساعات)، لو
+        if: always()
+        # A2 + Claude Fix 2 (10 Dec 2026): if: always() — this step
+        # must still run even when step 1 exits 1 (e.g. after a
+        # failed rescue dispatch). The watchdog's original sin was
+        # a step-1 failure skipping this catch-up on every tick.
         # العلامة لسه تحت مفتاحها ولو مفيش فحص شغال أو في الانتظار.
         # بحد أقصى محاولتين لكل نافذة (من عدد تشغيلات check-feeds
         # الفاشلة من بداية النافذة)، وبعد الحد بيبعت تنبيه تليجرام.

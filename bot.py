@@ -125,6 +125,23 @@ MENU_TEXT = "القايمة الرئيسية — اختار 👇"
 # bot-poll.yml still runs one-shot --poll, and --poll/--check behaviour
 # is unchanged.
 POLL_LOOP_TIMEOUT = 30           # getUpdates long-poll timeout (seconds)
+# Socket timeout for getUpdates MUST exceed the hold: Telegram holds an
+# empty long-poll the full POLL_LOOP_TIMEOUT seconds, then returns [];
+# a client timeout <= the hold fires first, so every empty round fails
+# (Dec 2026 heartbeat defect). Derived from the hold actually passed,
+# not a second magic number — raising the hold raises the client
+# timeout with it.
+POLL_CLIENT_TIMEOUT_MARGIN = 10
+
+
+def getupdates_http_timeout(hold):
+    """Client socket timeout for a getUpdates call with this hold.
+
+    hold 30 -> 40, hold 0 (one-shot --poll) -> 30, hold 50 -> 60.
+    """
+    return max(30, hold + POLL_CLIENT_TIMEOUT_MARGIN)
+
+
 POLL_LOOP_ERROR_SLEEP_SECONDS = 30  # pause after a failed fetch round
 
 
@@ -186,13 +203,13 @@ class BotAPI:
         else:
             self.base = f"https://api.telegram.org/bot{token}"
 
-    def call(self, method, params):
+    def call(self, method, params, http_timeout=30):
         data = json.dumps(params).encode("utf-8")
         req = Request(self.base + "/" + method, data=data, method="POST")
         req.add_header("Content-Type", "application/json")
         for attempt in (1, 2, 3):
             try:
-                with urlopen(req, timeout=30) as r:
+                with urlopen(req, timeout=http_timeout) as r:
                     resp = json.loads(r.read())
             except HTTPError as e:
                 body = e.read().decode("utf-8", "ignore")[:500]
@@ -226,7 +243,9 @@ class BotAPI:
 
     def get_updates(self, offset, timeout=0):
         return self.call("getUpdates",
-                         {"offset": offset, "timeout": timeout})["result"]
+                         {"offset": offset, "timeout": timeout},
+                         http_timeout=getupdates_http_timeout(timeout)
+                         )["result"]
 
     def send_message(self, chat_id, text, reply_markup=None):
         params = {"chat_id": chat_id, "text": text,
@@ -1311,7 +1330,7 @@ class Bot:
         round. A failed fetch round is logged and retried after
         POLL_LOOP_ERROR_SLEEP_SECONDS instead of killing the loop.
         SIGTERM/SIGINT set a stop flag (main thread only): the loop
-        finishes the current round — one long-poll of at most 30 s —
+        finishes the current round — one long-poll of at most 40 s —
         and exits cleanly; the offset is already persisted after every
         handled update, so nothing is lost. Ctrl-C ends it cleanly the
         same way when no handler could be installed. Returns the
@@ -1342,6 +1361,8 @@ class Bot:
                 except (ValueError, OSError):
                     pass
         print(f"poll-loop: starting (timeout={POLL_LOOP_TIMEOUT}s, "
+              f"client_timeout="
+              f"{getupdates_http_timeout(POLL_LOOP_TIMEOUT)}s, "
               f"state={self._state_path()}"
               + (f", max_minutes={max_minutes}" if max_minutes is not None
                  else "") + ")")

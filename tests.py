@@ -2474,6 +2474,24 @@ check("T16s2 watchdog: 20-min threshold + loop-run guard + rescue "
       # word-splitting (SC2086 killed CI run 48438217239 once).
       and "set -- $PARSED" not in _wd_raw)
 
+# (s2) Claude corrections (10 Dec 2026): step 2 (A2 catch-up) must
+# run even when step 1 exits 1 — GitHub skips a step with no `if:`
+# after a failure, so step 2 needs `if: always()`; and the rescue
+# dispatch target must exist in the repo (that would have caught
+# the original 422 on the deleted bot-poll.yml for free).
+_wd_steps = _wd["jobs"]["watchdog"].get("steps", [])
+_wd_step2 = [s for s in _wd_steps
+             if s.get("name") == "Catch up a missed check window"]
+_wd_step1 = [s for s in _wd_steps
+             if s.get("name") == "Check last poll and restart if stale"]
+check("T16s3 watchdog step 2 has if: always() (runs even when step 1 "
+      "exits 1); rescue target bot-poll-loop.yml exists in repo",
+      len(_wd_step2) == 1 and _wd_step2[0].get("if") == "always()"
+      and len(_wd_step1) == 1
+      and os.path.exists(os.path.join(
+          SRC, ".github", "workflows", "bot-poll-loop.yml"))
+      and "gh workflow run bot-poll-loop.yml" in _wd_raw)
+
 # (t) /status counts UNIQUE seen items (canonicalised) and shows
 # last_check_attempt / failed_updates count when present.
 _reset_state(
@@ -4232,6 +4250,38 @@ check("T23c failed fetch round does NOT stamp last_poll (sentinel kept)",
       and _disk23c.get("last_poll") == "2026-01-01T00:00:00Z"
       and _disk23c.get("offset") == 9201)
 
+# (ج2) جولة 409 Conflict (مستهلك تاني لنفس التوكن) جولة فاشلة:
+# مفيش ختم، مفيش كراش — الـ loop بيكمل بعد الـ backoff.
+class _ConflictAPI23(FakeAPI):
+    def get_updates(self, offset, timeout=0):
+        raise RuntimeError(
+            "Telegram getUpdates HTTP 409: Conflict: terminated by "
+            "other getUpdates request; make sure that only one bot "
+            "instance is running")
+
+
+_loop_state23c2 = os.path.join(TMP, "loop-state-23c2.json")
+with open(_loop_state23c2, "w", encoding="utf-8") as fh:
+    json.dump({"offset": 9201, "allowed_chat_ids": [111],
+               "last_check": None,
+               "last_poll": "2026-01-01T00:00:00Z"}, fh)
+api_conf23 = _ConflictAPI23()
+b_conf23 = botmod.Bot(api_conf23, env={}, state_file=_loop_state23c2)
+botmod.time.sleep = _raise_once23
+_raised23c2 = None
+try:
+    b_conf23.poll_loop(max_rounds=5)
+except RuntimeError as e:
+    _raised23c2 = e
+finally:
+    botmod.time.sleep = _orig_sleep23
+_disk23c2 = json.load(open(_loop_state23c2, encoding="utf-8"))
+check("T23c2 409 Conflict round does NOT stamp last_poll (sentinel "
+      "kept, no crash)",
+      str(_raised23c2) == "stop-test"
+      and _disk23c2.get("last_poll") == "2026-01-01T00:00:00Z"
+      and _disk23c2.get("offset") == 9201)
+
 # (د) max_minutes=0 مبيختمش (مفيش جولة أصلاً).
 _loop_state23d = os.path.join(TMP, "loop-state-23d.json")
 with open(_loop_state23d, "w", encoding="utf-8") as fh:
@@ -4299,15 +4349,22 @@ def _ts23(minutes_ago):
         "%Y-%m-%dT%H:%M:%SZ")
 
 
-def _run23(status, created_min_ago, updated_min_ago=None):
-    return {"status": status, "created_at": _ts23(created_min_ago),
-            "updated_at": _ts23(updated_min_ago if updated_min_ago
-                                is not None else created_min_ago)}
+def _run23(status, created_min_ago, updated_min_ago=None,
+             started_min_ago=None):
+    run = {"status": status, "created_at": _ts23(created_min_ago),
+           "updated_at": _ts23(updated_min_ago if updated_min_ago
+                               is not None else created_min_ago)}
+    if started_min_ago is not None:
+        run["run_started_at"] = _ts23(started_min_ago)
+    return run
 
 
-def _run_wd23(last_poll_min_ago, runs, api_fail=False, run_exit=0):
+def _run_wd23(last_poll_min_ago, runs, api_fail=False, run_exit=0,
+              last_poll_raw=None):
     # last_poll_min_ago: None -> last_poll None؛ "absent" -> مفيش
-    # ملف bot-state.json أصلاً. runs: None -> جسم قائمة مش JSON.
+    # ملف bot-state.json أصلاً. last_poll_raw: قيمة حرفية بدل
+    # التوليد من الدقايق (لاختبار last_poll مش قابل للتحليل).
+    # runs: None -> جسم قائمة مش JSON.
     _work23 = os.path.join(TMP, "wd23")
     os.makedirs(_work23, exist_ok=True)
     _state23 = os.path.join(_work23, "bot-state.json")
@@ -4315,8 +4372,9 @@ def _run_wd23(last_poll_min_ago, runs, api_fail=False, run_exit=0):
         if os.path.exists(_state23):
             os.remove(_state23)
     else:
-        _lp23 = (None if last_poll_min_ago is None
-                 else _ts23(last_poll_min_ago))
+        _lp23 = (last_poll_raw if last_poll_raw is not None
+                 else (None if last_poll_min_ago is None
+                       else _ts23(last_poll_min_ago)))
         with open(_state23, "w", encoding="utf-8") as fh:
             json.dump({"offset": 0, "allowed_chat_ids": [],
                        "last_poll": _lp23}, fh)
@@ -4390,6 +4448,68 @@ check("T23f11 unparseable runs list + stale -> rescue dispatch",
 _rc23f12, _out23f12, _log23f12 = _run_wd23(None, [])
 check("T23f12 missing last_poll + zero runs (list OK) -> rescue dispatch",
       _rc23f12 == 0 and _log23f12.count("workflow run") == 1)
+
+# Claude corrections (10 Dec 2026): Fix 2 explicit log line, Q5
+# run_started_at vs created_at, Q7 boundary shell cases.
+_rc23f13, _out23f13, _log23f13 = _run_wd23(25, [], api_fail=True)
+check("T23f13 list failure + AGE 25 -> dispatch, explicit stale "
+      "last_poll log line",
+      _rc23f13 == 0 and _log23f13.count("workflow run") == 1
+      and "::warning::runs list unavailable, rescuing on stale "
+          "last_poll" in _out23f13)
+# AGE -1 via an unparseable last_poll string (not just missing).
+_rc23f14, _out23f14, _log23f14 = _run_wd23(
+    60, [], api_fail=True, last_poll_raw="not-a-date")
+check("T23f14 list failure + unparseable last_poll (AGE -1) -> exit 0, "
+      "no dispatch",
+      _rc23f14 == 0 and "workflow run" not in _log23f14)
+_rc23f15, _out23f15, _log23f15 = _run_wd23(
+    60, [_run23("in_progress", 500, started_min_ago=399)])
+check("T23f15 in_progress created 500 / started 399 min ago -> exit 0 "
+      "(run_started_at governs, queue time excluded)",
+      _rc23f15 == 0 and "workflow run" not in _log23f15
+      and "healthy loop run in progress" in _out23f15)
+_rc23f16, _out23f16, _log23f16 = _run_wd23(
+    60, [_run23("in_progress", 500, started_min_ago=401)])
+check("T23f16 in_progress created 500 / started 401 min ago -> rescue "
+      "dispatch (wedged)",
+      _rc23f16 == 0 and _log23f16.count("workflow run") == 1)
+_rc23f17, _out23f17, _log23f17 = _run_wd23(
+    60, [_run23("queued", 401, started_min_ago=401)])
+check("T23f17 queued run created 401 min ago -> rescue dispatch "
+      "(queue time counts for queued runs)",
+      _rc23f17 == 0 and _log23f17.count("workflow run") == 1)
+_rc23f18, _out23f18, _log23f18 = _run_wd23(60, [_run23("queued", 399)])
+check("T23f18 queued run created 399 min ago -> exit 0, no dispatch",
+      _rc23f18 == 0 and "workflow run" not in _log23f18)
+_rc23f19, _out23f19, _log23f19 = _run_wd23(
+    60, [_run23("completed", 60, 9)])
+check("T23f19 latest completed 9 min ago (grace) -> exit 0, no dispatch",
+      _rc23f19 == 0 and "workflow run" not in _log23f19
+      and "handoff/chain window" in _out23f19)
+_rc23f20, _out23f20, _log23f20 = _run_wd23(
+    60, [_run23("completed", 60, 11)])
+check("T23f20 latest completed 11 min ago -> rescue dispatch",
+      _rc23f20 == 0 and _log23f20.count("workflow run") == 1)
+
+# (ز) age_min round-trip with the EXACT stamp format bot.py writes
+# (datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")): a
+# format mismatch would give AGE == -1 forever and silently disable
+# the rescue, so the round-trip itself is the test.
+_stamp23g = _dt23.now(_tz23.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+_loop_state23g = os.path.join(TMP, "loop-state-23g.json")
+with open(_loop_state23g, "w", encoding="utf-8") as fh:
+    json.dump({"offset": 0, "allowed_chat_ids": [],
+               "last_poll": _stamp23g}, fh)
+_age23g = _last_poll_age23(_loop_state23g)
+with open(_loop_state23g, "w", encoding="utf-8") as fh:
+    json.dump({"offset": 0, "allowed_chat_ids": [],
+               "last_poll": "2026-12-10 00:00:00+00:00"}, fh)
+_age23g_bad = _last_poll_age23(_loop_state23g)
+check("T23g last_poll stamp round-trips through age_min; wrong format "
+      "gives None (AGE -1)",
+      _age23g is not None and _age23g < 2
+      and _age23g_bad is None)
 
 print()
 print(f"TOTAL: {len(PASS)} passed, {len(FAIL)} failed")

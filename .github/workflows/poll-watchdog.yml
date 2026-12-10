@@ -3,7 +3,7 @@ name: Poll watchdog
 on:
   schedule:
     # كل 10 دقايق — يتأكد إن سلسلة الـ poll لسه شغالة، ولو وقفت
-    # يطلقها من جديد. السلسلة الذاتية في bot-poll.yml هي الأساس،
+    # يطلقها من جديد. السلسلة الذاتية في bot-poll-loop.yml هي الأساس،
     # وده شبكة أمان ليها.
     - cron: "*/10 * * * *"
   workflow_dispatch: # تشغيل يدوي من زر Run workflow
@@ -31,10 +31,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # last_poll من آخر نسخة ملتزمة من bot-state.json (الـ poll
-          # بيحدّثها كل دورة). العمر بالدقايق؛ -1 يعني مفقود أو
-          # مش قابل للتحليل — وفي الحالة دي نطلق تشغيل جديد بصوت
-          # عالي بدل ما نعمل ولا حاجة.
+          # last_poll من آخر نسخة ملتزمة من bot-state.json (الـ loop
+          # بيحدّثها كل جولة ناجحة). العمر بالدقايق؛ -1 يعني مفقود أو
+          # مش قابل للتحليل.
           AGE_MIN=$(python3 - <<'EOF'
           import json
           from datetime import datetime, timezone
@@ -48,33 +47,105 @@ jobs:
               print(-1)
           EOF
           )
+          # 1. Fast path: last_poll طازة (أقل من 20 دقيقة) — مفيش
+          # حاجة تتعمل.
           if [ "$AGE_MIN" -ge 0 ] && [ "$AGE_MIN" -lt 20 ]; then
-            echo "last_poll is fresh ($AGE_MIN min ago), watchdog does nothing."
+            echo "last_poll is fresh ($AGE_MIN min ago), watchdog does nothing. AGE=$AGE_MIN ACTIVE=n/a LAST_END_MIN=n/a"
             exit 0
           fi
           if [ "$AGE_MIN" -lt 0 ]; then
-            echo "::warning::Watchdog: last_poll missing or unparseable in bot-state.json — dispatching bot-poll anyway."
+            echo "::warning::Watchdog: last_poll missing or unparseable in bot-state.json."
           else
-            echo "::warning::Watchdog: last_poll is stale ($AGE_MIN min ago) — checking for a running poll."
+            echo "::warning::Watchdog: last_poll is stale ($AGE_MIN min ago) — checking bot-poll-loop runs."
           fi
-          RUNNING=$(gh api "repos/${{ github.repository }}/actions/workflows/bot-poll.yml/runs?per_page=5" --jq '[.workflow_runs[] | select(.status == "in_progress" or .status == "queued")] | length' 2>/dev/null || echo "unknown")
-          case "$RUNNING" in
-            ""|unknown)
-              echo "::warning::Watchdog: could not list bot-poll runs, dispatching anyway."
-              ;;
-            0)
-              ;;
-            *)
-              echo "healthy poll in progress, no dispatch ($RUNNING run(s) in progress/queued)."
+          # 2. قائمة تشغيلات bot-poll-loop من غير فلتر (?status= مش
+          # موثوق)؛ الفلترة هنا على العميل. فشل الجلب أو تحليل الـ JSON
+          # بيرجع للـ last_poll: إشارة بايتة + قائمة مجهولة = إنقاذ،
+          # ولا إشارة خالص = سكوت وإعادة المحاولة في التشغيل الجاي.
+          # (الـ if بيحمي من bash -e: فشل gh أو python مبيقتلش
+          # الخطوة، بيخلي LIST_OK بصفر.)
+          RUNS_JSON=""
+          LIST_OK=0
+          if RUNS_JSON=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/bot-poll-loop.yml/runs?per_page=10" 2>/dev/null); then
+            if [ -n "$RUNS_JSON" ] && PARSED=$(printf '%s' "$RUNS_JSON" | python3 -c '
+          import json, sys
+          from datetime import datetime, timezone
+          try:
+              runs = json.load(sys.stdin).get("workflow_runs", [])
+          except Exception:
+              sys.exit(1)
+          now = datetime.now(timezone.utc)
+          def age(ts):
+              try:
+                  dt = datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(
+                      tzinfo=timezone.utc)
+                  return int((now - dt).total_seconds() // 60)
+              except Exception:
+                  return -1
+          active = [r for r in runs
+                    if r.get("status") in ("in_progress", "queued")]
+          oldest = -1
+          for r in active:
+              a = age(r.get("created_at") or "")
+              if a >= 0 and (oldest < 0 or a > oldest):
+                  oldest = a
+          latest_status = runs[0].get("status") if runs else "none"
+          last_end = -1
+          if runs and runs[0].get("status") == "completed":
+              last_end = age(runs[0].get("updated_at") or "")
+          print(f"{len(active)} {oldest} {last_end} {latest_status}")
+          '); then
+              LIST_OK=1
+              set -- $PARSED
+              ACTIVE=$1
+              OLDEST_MIN=$2
+              LAST_END_MIN=$3
+              LATEST_STATUS=$4
+            fi
+          fi
+          if [ "$LIST_OK" = "0" ]; then
+            echo "Watchdog: could not list bot-poll-loop runs. AGE=$AGE_MIN ACTIVE=unknown LAST_END_MIN=unknown"
+            if [ "$AGE_MIN" -ge 20 ]; then
+              echo "::warning::Watchdog: run list unknown + last_poll stale — dispatching rescue."
+            else
+              echo "::warning::Watchdog: run list unknown + no last_poll signal — doing nothing, retry next tick."
               exit 0
-              ;;
-          esac
-          if gh workflow run bot-poll.yml --ref main --repo "${{ github.repository }}"; then
-            echo "::warning::Watchdog dispatched bot-poll (last_poll was stale/missing)."
+            fi
           else
-            echo "::error::Watchdog failed to dispatch bot-poll."
-            exit 1
+            echo "Watchdog: AGE=$AGE_MIN ACTIVE=$ACTIVE LAST_END_MIN=$LAST_END_MIN LATEST=$LATEST_STATUS"
+            # 3. فيه تشغيل نشط: سليم إلا لو أقدم واحد معلّق أكتر من
+            # 400 دقيقة (runner معلّق؛ الـ rescue بيقف في الطابور
+            # وراه ومش بيضر).
+            if [ "$ACTIVE" -gt 0 ]; then
+              if [ "$OLDEST_MIN" -gt 400 ]; then
+                echo "::warning::Watchdog: oldest active loop run is $OLDEST_MIN min old (wedged?) — dispatching rescue."
+              else
+                echo "healthy loop run in progress/queued ($ACTIVE run(s)), no dispatch."
+                exit 0
+              fi
+            # 4. مهلة تسليم: آخر تشغيل خلص من أقل من 10 دقايق — ممكن
+            # الخليفة لسه مش باين في الـ API.
+            elif [ "$LATEST_STATUS" = "completed" ] && [ "$LAST_END_MIN" -ge 0 ] && [ "$LAST_END_MIN" -lt 10 ]; then
+              echo "latest loop run completed $LAST_END_MIN min ago — handoff/chain window, no dispatch."
+              exit 0
+            fi
           fi
+          # 5. Rescue: إطلاق bot-poll-loop.yml من جديد، 3 محاولات
+          # بفاصل 20 ثانية؛ الفشل بعد التالتة بصوت عالي.
+          attempt=1
+          while [ "$attempt" -le 3 ]; do
+            if gh workflow run bot-poll-loop.yml --ref main --repo "$GITHUB_REPOSITORY" -f mode=live -f max_minutes=330 -f chain_budget=-1; then
+              echo "::warning::Watchdog dispatched bot-poll-loop.yml (last_poll was stale/missing)."
+              exit 0
+            fi
+            echo "::warning::Watchdog: rescue dispatch attempt $attempt failed."
+            attempt=$((attempt + 1))
+            if [ "$attempt" -le 3 ]; then
+              sleep 20 || true
+            fi
+          done
+          echo "::error::Watchdog failed to dispatch bot-poll-loop.yml after 3 attempts."
+          exit 1
       - name: Catch up a missed check window
         # A2: بيرجع أحدث نافذة فحص فاتت بس (عمرها ≤ ~6 ساعات)، لو
         # العلامة لسه تحت مفتاحها ولو مفيش فحص شغال أو في الانتظار.

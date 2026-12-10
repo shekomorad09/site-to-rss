@@ -104,8 +104,9 @@ Tests:
       lives in a local file (BOT_STATE_FILE or bot-state.local.json)
       and never touches the git-tracked bot-state.json, while the
       default Bot still uses bot-state.json and one-shot poll() still
-      calls get_updates(offset) with no timeout; bot-poll.yml still
-      invokes --poll and never mentions --poll-loop. The loop itself
+      calls get_updates(offset) with no timeout; bot-poll.yml was
+      deleted at cutover (9 Dec 2026) — no workflow runs one-shot
+      --poll anymore. The loop itself
       is invoked only by the dormant bot-poll-loop.yml workflow (T22).
   T21 stale-tap tolerance (Phase 4, tests only — NO production change):
       handle_callback already swallows ANY answerCallbackQuery failure
@@ -135,6 +136,16 @@ Tests:
       remote and is a no-op in trial mode; the run script seeds the
       local state from the tracked file on a live start and keeps the
       trial run fully isolated from the tracked state.
+  T23 watchdog fix (10 Dec 2026): poll_loop() stamps last_poll after
+      every successful fetch round (even empty ones) so the 15-min sync
+      commits a fresh value; failed fetch rounds and max_minutes=0 never
+      stamp; the loop still never writes the tracked file directly.
+      poll-watchdog.yml step 1 re-points at bot-poll-loop.yml with a
+      fresh fast-path, an unfiltered client-side-filtered runs list, an
+      active-run guard with a >400-min wedged-runner escape, a 10-min
+      handoff grace, and a 3-attempt rescue dispatch (live/330/-1);
+      the step-1 decision logic is tested by running the YAML's own run
+      block with a stubbed gh (same convention as T22f).
 """
 import json
 import os
@@ -372,7 +383,7 @@ class FakeAPI:
     def __init__(self):
         self.sent = []
 
-    def get_updates(self, offset):
+    def get_updates(self, offset, timeout=0):
         return []
 
     def send_message(self, chat_id, text, reply_markup=None):
@@ -1584,17 +1595,35 @@ check("T15f repair: both 8-Dec items recorded in seen, new id not yet",
       and not (botmod.item_keys(_new) & _repaired_exp)
       and len(_repaired) == 22, f"repaired={len(_repaired)}")
 
-# T15g (محدَّث — السلوك اتغيّر عمداً): كل ووركفلو ليه مجموعة
-# concurrency الخاصة بيه، cancel-in-progress false، وكل خطوة
-# Commit فيها `if: always()` وبتستخدم push-state.sh، مع timeouts
-# المعلنة. (النسخة القديمة كانت بتفترض مجموعة واحدة مشتركة —
-# ده كان سبب إلغاء فحص إعادة الإرسال 48028727889.)
+# T15g (محدَّث — bot-poll.yml اتحذف في الـ cutover 9 ديسمبر 2026):
+# كل ووركفلو باقي ليه مجموعة concurrency الخاصة بيه، cancel-in-progress
+# false، وكل خطوة Commit فيها `if: always()` وبتستخدم push-state.sh،
+# مع timeouts المعلنة. (النسخة القديمة كانت بتفترض مجموعة واحدة
+# مشتركة — ده كان سبب إلغاء فحص إعادة الإرسال 48028727889.)
 import yaml as _yaml
 _wf = {}
-for _name in ("bot-poll.yml", "check-feeds.yml", "weekly-maintenance.yml"):
+for _name in ("check-feeds.yml", "weekly-maintenance.yml"):
     _p = os.path.join(SRC, ".github", "workflows", _name)
     _raw = open(_p, encoding="utf-8").read()
     _wf[_name] = (_yaml.safe_load(_raw), _raw)
+# bot-poll.yml نفسه اتحذف؛ والـ poller الوحيد الباقي هو
+# bot-poll-loop.yml (بنية مختلفة — مغطاة في T22e)، والـ watchdog
+# اتصلح في إصلاح ديسمبر 2026 فبيشير لـ bot-poll-loop.yml؛
+# bot-poll-loop.yml بيذكر الملف المحذوف في تعليق الترويسة بس
+# (قبل jobs:).
+_wf_all_raw = {}
+for _fn in sorted(os.listdir(os.path.join(SRC, ".github", "workflows"))):
+    if _fn.endswith(".yml"):
+        _wf_all_raw[_fn] = open(os.path.join(
+            SRC, ".github", "workflows", _fn), encoding="utf-8").read()
+check("T15g0 bot-poll.yml deleted; only bot-poll-loop.yml (header "
+      "comment) still names it",
+      not os.path.exists(os.path.join(
+          SRC, ".github", "workflows", "bot-poll.yml"))
+      and sorted(n for n, raw in _wf_all_raw.items()
+                 if "bot-poll.yml" in raw)
+      == ["bot-poll-loop.yml"]
+      and "run-poll-loop.sh" in _wf_all_raw["bot-poll-loop.yml"])
 
 
 def _job_steps(wf_data, job):
@@ -1610,7 +1639,7 @@ def _commit_step(wf_data, job):
 
 check("T15g1 workflows have SEPARATE concurrency groups, never cancelled",
       {_wf[n][0].get("concurrency", {}).get("group") for n in _wf}
-      == {"bot-poll", "check-feeds", "weekly-maintenance"}
+      == {"check-feeds", "weekly-maintenance"}
       and all(d.get("concurrency", {}).get("cancel-in-progress") is False
               for d, _ in _wf.values()),
       str({n: d.get("concurrency") for n, (d, _) in _wf.items()}))
@@ -1620,30 +1649,33 @@ _crons = [s.get("cron") for s in _on.get("schedule", [])]
 check("T15g2 check-feeds has 06:00 + 08:30 + 18:00 UTC crons",
       set(_crons) == {"0 6 * * *", "30 8 * * *", "0 18 * * *"},
       str(_crons))
-_bp_raw = _wf["bot-poll.yml"][1]
 _window_sh = open(os.path.join(SRC, ".github", "scripts", "window.sh"),
                   encoding="utf-8").read()
-# T15g3 (محدَّث — المنطق اتنقل من YAML لسكربت): نوافذ الفحص التلاتة
-# و مفاتيحها (-06/-08/-18) معرّفة في window.sh، وخطوة الإرسال في
-# bot-poll.yml بتنادي dispatch-check.sh (اللي بيستخدم window.sh).
-# السلوك نفسه بيتختبر تنفيذياً في T17، مش بنص ثابت.
-check("T15g3 windows 06:00/08:30/18:00 map to -06/-08/-18 in window.sh, bot-poll calls dispatch-check.sh",
+_dc_raw = open(os.path.join(SRC, ".github", "scripts",
+                            "dispatch-check.sh"),
+               encoding="utf-8").read()
+# T15g3 (محدَّث — المنطق اتنقل من YAML لسكربت، وبعدين الـ caller
+# نفسه اتحذف مع bot-poll.yml): نوافذ الفحص التلاتة ومفاتيحها
+# (-06/-08/-18) معرّفة في window.sh؛ وdispatch-check.sh لسه موجود
+# على القرص وبيستخدم window.sh (يتيم من غير caller — الـ catch-up
+# بتاع النوافذ الفايتة بقى في watchdog-recover.sh). السلوك نفسه
+# بيتختبر تنفيذياً في T17، مش بنص ثابت.
+check("T15g3 windows 06:00/08:30/18:00 map to -06/-08/-18 in window.sh; orphaned dispatch-check.sh still sources window.sh",
       "06:0[0-9] | 06:1[0-4]" in _window_sh
       and "08:3[0-9] | 08:4[0-4]" in _window_sh
       and "18:0[0-9] | 18:1[0-4]" in _window_sh
       and '"-06"' in _window_sh and '"-08"' in _window_sh
       and '"-18"' in _window_sh
-      and "dispatch-check.sh" in _bp_raw
-      and "last-check-dispatch" not in _bp_raw)
+      and "window.sh" in _dc_raw
+      and "last-check-dispatch" not in _window_sh)
 check("T15g4 every Commit step: if always() + push-state.sh, no skip",
       all(_commit_step(d, j).get("if") == "always()"
           and "push-state.sh" in _commit_step(d, j).get("run", "")
           for (d, _), j in zip(_wf.values(),
-                               ("poll", "check", "maintenance")))
+                               ("check", "maintenance")))
       and all("skipping push" not in raw for _, raw in _wf.values()))
-check("T15g5 workflow timeouts: poll 10 / check 15 / maintenance 10",
-      _wf["bot-poll.yml"][0]["jobs"]["poll"].get("timeout-minutes") == 10
-      and _wf["check-feeds.yml"][0]["jobs"]["check"].get(
+check("T15g5 workflow timeouts: check 15 / maintenance 10",
+      _wf["check-feeds.yml"][0]["jobs"]["check"].get(
           "timeout-minutes") == 15
       and _wf["weekly-maintenance.yml"][0]["jobs"]["maintenance"].get(
           "timeout-minutes") == 10)
@@ -2428,10 +2460,16 @@ check("T16s1 watchdog: */10 schedule, 5-min timeout, no commit step",
       _wd_crons == ["*/10 * * * *"]
       and _wd["jobs"]["watchdog"].get("timeout-minutes") == 5
       and "push-state.sh" not in _wd_raw, str(_wd_crons))
-check("T16s2 watchdog: 20-min staleness threshold + in-progress guard",
+check("T16s2 watchdog: 20-min threshold + loop-run guard + rescue "
+      "dispatch to bot-poll-loop.yml (live/330/-1), no bot-poll.yml",
       '"$AGE_MIN" -lt 20' in _wd_raw
       and "in_progress" in _wd_raw and "queued" in _wd_raw
-      and "gh workflow run bot-poll.yml" in _wd_raw)
+      and "bot-poll-loop.yml/runs" in _wd_raw
+      and '"$LAST_END_MIN" -lt 10' in _wd_raw
+      and '"$OLDEST_MIN" -gt 400' in _wd_raw
+      and "gh workflow run bot-poll-loop.yml" in _wd_raw
+      and "-f mode=live -f max_minutes=330 -f chain_budget=-1" in _wd_raw
+      and "bot-poll.yml" not in _wd_raw)
 
 # (t) /status counts UNIQUE seen items (canonicalised) and shows
 # last_check_attempt / failed_updates count when present.
@@ -3246,8 +3284,8 @@ check("T17o2 push-state: malformed ours loses to valid theirs",
 
 # T17p: workflow structure — watchdog has its own concurrency group,
 # check-feeds has the window_key input + a success-gated record step,
-# the dispatch step keeps if: always() (weak guard), CI + requirements
-# exist.
+# the old bot-poll dispatch step is gone with the file, CI +
+# requirements exist.
 _wd = _yaml.safe_load(open(os.path.join(
     SRC, ".github", "workflows", "poll-watchdog.yml"),
     encoding="utf-8").read())
@@ -3257,8 +3295,13 @@ _cf = _yaml.safe_load(open(os.path.join(
 _cf_steps = _cf["jobs"]["check"]["steps"]
 _record = [s for s in _cf_steps
            if s.get("name") == "Record completed window"]
-_dispatch = [s for s in
-             _wf["bot-poll.yml"][0]["jobs"]["poll"]["steps"]
+# T17p3 (محدَّث — خطوة الـ dispatch دي كانت في bot-poll.yml واتحذفت
+# معاه): مفيش ووركفلو باقي فيه خطوة "Dispatch check-feeds in window"؛
+# الـ catch-up بتاع النوافذ الفايتة بقى في watchdog-recover.sh
+# (step 2 في poll-watchdog.yml).
+_dispatch = [s for (d, _), j in zip(_wf.values(),
+                                    ("check", "maintenance"))
+             for s in _job_steps(d, j)
              if s.get("name") == "Dispatch check-feeds in window"]
 _req = open(os.path.join(SRC, "requirements.txt"),
             encoding="utf-8").read()
@@ -3271,9 +3314,9 @@ check("T17p2 check-feeds: optional window_key input + success-gated record step"
       and len(_record) == 1
       and "success()" in str(_record[0].get("if", ""))
       and "last-check-completed" in _record[0].get("run", ""))
-check("T17p3 dispatch step keeps if: always() (weak guard only)",
-      len(_dispatch) == 1
-      and _dispatch[0].get("if") == "always()")
+check("T17p3 old bot-poll dispatch step is gone with the file (no "
+      "workflow dispatches check-feeds in-window anymore)",
+      len(_dispatch) == 0)
 check("T17p4 CI workflow + requirements.txt (pyyaml, Pillow) exist",
       os.path.exists(os.path.join(
           SRC, ".github", "workflows", "ci.yml"))
@@ -3666,13 +3709,24 @@ _disk_def20 = json.load(open(os.path.join(TMP, "bot-state.json"),
 check("T20f2 default Bot one-shot poll still writes bot-state.json",
       n_one_def == 1 and _disk_def20.get("offset") == 7302)
 
-# (و) السكون: مفيش حاجة بتنادي الـ loop — الـ workflow لسه --poll بس.
-_poll_yml20 = open(os.path.join(SRC, ".github/workflows/bot-poll.yml"),
-                   encoding="utf-8").read()
+# (و) السكون: bot-poll.yml اتحذف في الـ cutover — مفيش ووركفلو
+# بينادي --poll (one-shot) خالص؛ الـ poller الوحيد هو
+# bot-poll-loop.yml اللي بينادي --poll-loop.
+_wf20_raw = {}
+for _fn in sorted(os.listdir(os.path.join(SRC, ".github", "workflows"))):
+    if _fn.endswith(".yml"):
+        _wf20_raw[_fn] = open(os.path.join(
+            SRC, ".github", "workflows", _fn), encoding="utf-8").read()
 _bot_src20 = open(os.path.join(SRC, "bot.py"), encoding="utf-8").read()
-check("T20g bot-poll.yml still runs one-shot --poll, never --poll-loop",
-      "python3 bot.py --poll" in _poll_yml20
-      and "--poll-loop" not in _poll_yml20)
+check("T20g bot-poll.yml deleted; no workflow runs one-shot --poll, "
+      "only bot-poll-loop.yml runs --poll-loop",
+      not os.path.exists(os.path.join(
+          SRC, ".github", "workflows", "bot-poll.yml"))
+      and not any(re.search(r"bot\.py --poll(?!-loop)", raw)
+                  for raw in _wf20_raw.values())
+      and "bot.py --poll-loop" in open(os.path.join(
+          SRC, ".github", "scripts", "run-poll-loop.sh"),
+          encoding="utf-8").read())
 check("T20g2 poll_loop() has exactly one call site (--poll-loop in main, with max_minutes)",
       _bot_src20.count(".poll_loop(") == 1
       and '"--poll-loop"' in _bot_src20
@@ -3880,13 +3934,12 @@ check("T22d API base override hits the repo stub (canned update + "
 
 # (هـ) بنية الـ workflow: ساكن — workflow_dispatch بس، من غير schedule
 # أو push أو cron؛ مجموعة تزامن واحدة، تايم أوت 360 دقيقة، والحد
-# الافتراضي 330 دقيقة؛ والـ bot-poll.yml لسه زي ما هو.
+# الافتراضي 330 دقيقة؛ والـ bot-poll.yml اتحذف في الـ cutover
+# (الـ loop بقى الـ poller الوحيد).
 _loop_yml22 = open(os.path.join(SRC,
                                 ".github/workflows/bot-poll-loop.yml"),
                    encoding="utf-8").read()
 _on22 = re.search(r"^on:\n((?:  .*\n)+)", _loop_yml22, re.M).group(1)
-_poll_yml22 = open(os.path.join(SRC, ".github/workflows/bot-poll.yml"),
-                   encoding="utf-8").read()
 check("T22e loop workflow dormant: workflow_dispatch only, no "
       "schedule/push/cron; own concurrency group; 360m job, 330m bound",
       "workflow_dispatch:" in _on22
@@ -3902,10 +3955,11 @@ check("T22e loop workflow dormant: workflow_dispatch only, no "
       and "chain-poll-loop.sh" in _loop_yml22
       and "python3 bot.py --poll" not in _loop_yml22
       and "bot-poll.yml" not in _loop_yml22.split("jobs:")[1])
-check("T22e2 bot-poll.yml untouched by the chaining change",
-      "python3 bot.py --poll" in _poll_yml22
-      and "--poll-loop" not in _poll_yml22
-      and "bot-poll-loop" not in _poll_yml22)
+check("T22e2 bot-poll.yml deleted by the cutover (loop is the only "
+      "poller)",
+      not os.path.exists(os.path.join(
+          SRC, ".github", "workflows", "bot-poll.yml"))
+      and "bot-poll.yml" not in _loop_yml22.split("jobs:")[1])
 
 # (و) سكربت السلسلة مع gh مزيّف: بيطلق بالميزانية منقّصة، بيتخطى لو
 # فيه تشغيل تاني معلّق أو الميزانية صفر، وبيفشل بصوت عالي بعد 3
@@ -4086,6 +4140,253 @@ check("T22h run script seeds local state from tracked on a live start; "
       and _tracked22b["offset"] == 105
       and _ncommits22_5 == _ncommits22_base
       and "sendMessage" in _stub_log22)
+
+# ------------------------------------------------------------------ T23
+# Watchdog fix (10 Dec 2026): heartbeat in poll_loop() + step-1
+# re-point at bot-poll-loop.yml. See the module docstring (T23).
+from datetime import datetime as _dt23, timezone as _tz23
+from datetime import timedelta as _td23
+
+
+def _last_poll_age23(state_path):
+    try:
+        raw = json.load(open(state_path, encoding="utf-8")).get(
+            "last_poll") or ""
+        dt = _dt23.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=_tz23.utc)
+        return (_dt23.now(_tz23.utc) - dt).total_seconds() / 60.0
+    except Exception:
+        return None
+
+
+# (أ) جولات فاضية بتختم last_poll؛ والملف المتتبَّع مبيتلمسش.
+_loop_state23a = os.path.join(TMP, "loop-state-23a.json")
+with open(_loop_state23a, "w", encoding="utf-8") as fh:
+    json.dump({"offset": 9001, "allowed_chat_ids": [111],
+               "last_check": None, "last_poll": None}, fh)
+_tracked23a_before = open(os.path.join(TMP, "bot-state.json"),
+                          "rb").read()
+api_empty23 = _LoopAPI([[], []])
+b_empty23 = botmod.Bot(api_empty23, env={}, state_file=_loop_state23a)
+n_empty23 = b_empty23.poll_loop(max_rounds=2)
+_age23a = _last_poll_age23(_loop_state23a)
+_tracked23a_after = open(os.path.join(TMP, "bot-state.json"),
+                         "rb").read()
+check("T23a empty loop rounds stamp last_poll; tracked file untouched",
+      n_empty23 == 0 and _age23a is not None and _age23a < 2
+      and _tracked23a_before == _tracked23a_after)
+
+# (ب) مع ترافيك: الـ offset و last_poll بيتقدموا مع بعض (حالة
+# الخطوة (د) — ضغطة شريف).
+_loop_state23b = os.path.join(TMP, "loop-state-23b.json")
+with open(_loop_state23b, "w", encoding="utf-8") as fh:
+    json.dump({"offset": 9101, "allowed_chat_ids": [111],
+               "last_check": None, "last_poll": None}, fh)
+api_traf23 = _LoopAPI([[{"update_id": 9101,
+                        "message": {"chat": {"id": 111},
+                                    "text": "/list"}}]])
+b_traf23 = botmod.Bot(api_traf23, env={}, state_file=_loop_state23b)
+n_traf23 = b_traf23.poll_loop(max_rounds=1)
+_disk23b = json.load(open(_loop_state23b, encoding="utf-8"))
+check("T23b loop with traffic: offset + last_poll both advance",
+      n_traf23 == 1 and _disk23b.get("offset") == 9102
+      and _last_poll_age23(_loop_state23b) is not None
+      and _last_poll_age23(_loop_state23b) < 2
+      and any("comss-club" in s[2] for s in api_traf23.sent
+              if s[0] == "message"))
+
+# (ج) جولة جلب فاشلة مبتختمش last_poll (القيمة الحارسة بتفضل).
+class _AlwaysFailAPI23(FakeAPI):
+    def get_updates(self, offset, timeout=0):
+        raise RuntimeError("network down")
+
+
+_loop_state23c = os.path.join(TMP, "loop-state-23c.json")
+with open(_loop_state23c, "w", encoding="utf-8") as fh:
+    json.dump({"offset": 9201, "allowed_chat_ids": [111],
+               "last_check": None,
+               "last_poll": "2026-01-01T00:00:00Z"}, fh)
+api_fail23 = _AlwaysFailAPI23()
+b_fail23 = botmod.Bot(api_fail23, env={}, state_file=_loop_state23c)
+_orig_sleep23 = botmod.time.sleep
+
+
+def _raise_once23(s):
+    raise RuntimeError("stop-test")
+
+
+botmod.time.sleep = _raise_once23
+_raised23 = None
+try:
+    b_fail23.poll_loop(max_rounds=5)
+except RuntimeError as e:
+    _raised23 = e
+finally:
+    botmod.time.sleep = _orig_sleep23
+_disk23c = json.load(open(_loop_state23c, encoding="utf-8"))
+check("T23c failed fetch round does NOT stamp last_poll (sentinel kept)",
+      str(_raised23) == "stop-test"
+      and _disk23c.get("last_poll") == "2026-01-01T00:00:00Z"
+      and _disk23c.get("offset") == 9201)
+
+# (د) max_minutes=0 مبيختمش (مفيش جولة أصلاً).
+_loop_state23d = os.path.join(TMP, "loop-state-23d.json")
+with open(_loop_state23d, "w", encoding="utf-8") as fh:
+    json.dump({"offset": 9301, "allowed_chat_ids": [111],
+               "last_check": None, "last_poll": None}, fh)
+api_mm023 = _CountingLoopAPI22()
+b_mm023 = botmod.Bot(api_mm023, env={}, state_file=_loop_state23d)
+n_mm023 = b_mm023.poll_loop(max_rounds=100, max_minutes=0)
+_disk23d = json.load(open(_loop_state23d, encoding="utf-8"))
+check("T23d max_minutes=0 does not stamp last_poll",
+      n_mm023 == 0 and api_mm023.calls == 0
+      and _disk23d.get("last_poll") is None)
+
+# (هـ) وضع التجربة: الحالة المحلية بتاعة تشغيل T22h التجريبي شايلة
+# last_poll طازة (الـ heartbeat وصل للملف المحلي، ومن غير دفع).
+_trial_local_path23 = os.path.join(_repo22, "bot-state.local.json")
+_age23e = _last_poll_age23(_trial_local_path23)
+_trial_local23 = json.load(open(_trial_local_path23, encoding="utf-8"))
+check("T23e trial run local state carries a fresh last_poll "
+      "(T22h artifacts)",
+      _age23e is not None and _age23e < 10
+      and _trial_local23.get("offset") == 9000002)
+
+# (و) منطق الخطوة 1 في الـ watchdog: نشغّل كتلة الـ run نفسها من
+# الـ YAML (مش نسخة) مع gh مزيّف — نفس اتفاقية T22f. التشغيل
+# بـ bash -e زي الـ runner بالظبط.
+_wd_raw23 = open(os.path.join(
+    SRC, ".github", "workflows", "poll-watchdog.yml"),
+    encoding="utf-8").read()
+_step1_start23 = _wd_raw23.index(
+    "- name: Check last poll and restart if stale")
+_run_at23 = _wd_raw23.index("run: |", _step1_start23)
+_block23 = []
+for _ln in _wd_raw23[_run_at23:].splitlines()[1:]:
+    if _ln.strip() == "":
+        _block23.append("")
+    elif _ln.startswith("          "):
+        _block23.append(_ln[10:])
+    else:
+        break
+_wd_step1_23 = os.path.join(TMP, "watchdog-step1.sh")
+with open(_wd_step1_23, "w", encoding="utf-8") as fh:
+    fh.write("\n".join(_block23) + "\n")
+_ghbin23 = os.path.join(TMP, "gh-stub-bin-23")
+os.makedirs(_ghbin23, exist_ok=True)
+_ghlog23 = os.path.join(TMP, "gh-stub-23.log")
+_runsfile23 = os.path.join(TMP, "gh-stub-23-runs.json")
+with open(os.path.join(_ghbin23, "gh"), "w", encoding="utf-8") as fh:
+    fh.write("#!/bin/sh\n"
+             "echo \"$@\" >> \"$GH_STUB_LOG\"\n"
+             "if [ \"$1\" = \"api\" ]; then\n"
+             "  if [ \"$GH_STUB_API_FAIL\" = \"1\" ]; then exit 1; fi\n"
+             "  cat \"$GH_STUB_RUNS_FILE\"\n"
+             "  exit 0\n"
+             "fi\n"
+             "exit ${GH_STUB_RUN_EXIT:-0}\n")
+os.chmod(os.path.join(_ghbin23, "gh"), 0o755)
+with open(os.path.join(_ghbin23, "sleep"), "w", encoding="utf-8") as fh:
+    fh.write("#!/bin/sh\n# no-op sleep: the watchdog's 20s retry wait\n")
+os.chmod(os.path.join(_ghbin23, "sleep"), 0o755)
+
+
+def _ts23(minutes_ago):
+    return (_dt23.now(_tz23.utc) - _td23(minutes=minutes_ago)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ")
+
+
+def _run23(status, created_min_ago, updated_min_ago=None):
+    return {"status": status, "created_at": _ts23(created_min_ago),
+            "updated_at": _ts23(updated_min_ago if updated_min_ago
+                                is not None else created_min_ago)}
+
+
+def _run_wd23(last_poll_min_ago, runs, api_fail=False, run_exit=0):
+    # last_poll_min_ago: None -> last_poll None؛ "absent" -> مفيش
+    # ملف bot-state.json أصلاً. runs: None -> جسم قائمة مش JSON.
+    _work23 = os.path.join(TMP, "wd23")
+    os.makedirs(_work23, exist_ok=True)
+    _state23 = os.path.join(_work23, "bot-state.json")
+    if last_poll_min_ago == "absent":
+        if os.path.exists(_state23):
+            os.remove(_state23)
+    else:
+        _lp23 = (None if last_poll_min_ago is None
+                 else _ts23(last_poll_min_ago))
+        with open(_state23, "w", encoding="utf-8") as fh:
+            json.dump({"offset": 0, "allowed_chat_ids": [],
+                       "last_poll": _lp23}, fh)
+    if runs is None:
+        with open(_runsfile23, "w", encoding="utf-8") as fh:
+            fh.write("this is not json{")
+    else:
+        with open(_runsfile23, "w", encoding="utf-8") as fh:
+            json.dump({"total_count": len(runs),
+                       "workflow_runs": runs}, fh)
+    if os.path.exists(_ghlog23):
+        os.remove(_ghlog23)
+    env = dict(os.environ, PATH=_ghbin23 + ":" + os.environ["PATH"],
+               GH_STUB_LOG=_ghlog23, GH_STUB_RUNS_FILE=_runsfile23,
+               GH_STUB_API_FAIL="1" if api_fail else "0",
+               GH_STUB_RUN_EXIT=str(run_exit),
+               GITHUB_REPOSITORY="o/r")
+    r = subprocess.run(["bash", "-e", _wd_step1_23], cwd=_work23, env=env,
+                       capture_output=True, text=True, timeout=60)
+    log = ""
+    if os.path.exists(_ghlog23):
+        log = open(_ghlog23, encoding="utf-8").read()
+    return r.returncode, r.stdout + r.stderr, log
+
+
+_rc23f1, _out23f1, _log23f1 = _run_wd23(5, [])
+check("T23f1 fresh last_poll (5 min) -> exit 0, no gh call at all",
+      _rc23f1 == 0 and _log23f1 == ""
+      and "last_poll is fresh" in _out23f1)
+_rc23f2, _out23f2, _log23f2 = _run_wd23(
+    60, [_run23("in_progress", 30)])
+check("T23f2 stale + in_progress run -> exit 0, no dispatch, loop "
+      "target queried",
+      _rc23f2 == 0 and "workflow run" not in _log23f2
+      and "bot-poll-loop.yml/runs" in _log23f2
+      and "AGE=60 ACTIVE=1" in _out23f2)
+_rc23f3, _out23f3, _log23f3 = _run_wd23(60, [_run23("queued", 5)])
+check("T23f3 stale + queued run -> exit 0, no dispatch",
+      _rc23f3 == 0 and "workflow run" not in _log23f3)
+_rc23f4, _out23f4, _log23f4 = _run_wd23(
+    60, [_run23("in_progress", 500)])
+check("T23f4 stale + active run 500 min old (wedged) -> rescue dispatch",
+      _rc23f4 == 0 and _log23f4.count("workflow run") == 1
+      and "mode=live" in _log23f4 and "max_minutes=330" in _log23f4
+      and "chain_budget=-1" in _log23f4)
+_rc23f5, _out23f5, _log23f5 = _run_wd23(
+    60, [_run23("completed", 60, 2)])
+check("T23f5 stale + latest completed 2 min ago (grace) -> exit 0, "
+      "no dispatch",
+      _rc23f5 == 0 and "workflow run" not in _log23f5
+      and "handoff/chain window" in _out23f5)
+_rc23f6, _out23f6, _log23f6 = _run_wd23(
+    60, [_run23("completed", 90, 30)])
+check("T23f6 stale + latest completed 30 min ago -> rescue dispatch",
+      _rc23f6 == 0 and _log23f6.count("workflow run") == 1)
+_rc23f7, _out23f7, _log23f7 = _run_wd23(60, [], api_fail=True)
+check("T23f7 list failure + stale last_poll -> rescue dispatch",
+      _rc23f7 == 0 and _log23f7.count("workflow run") == 1)
+_rc23f8, _out23f8, _log23f8 = _run_wd23(None, [], api_fail=True)
+check("T23f8 list failure + missing last_poll -> exit 0, no dispatch",
+      _rc23f8 == 0 and "workflow run" not in _log23f8)
+_rc23f9, _out23f9, _log23f9 = _run_wd23(60, [])
+check("T23f9 zero runs ever + stale -> rescue dispatch",
+      _rc23f9 == 0 and _log23f9.count("workflow run") == 1)
+_rc23f10, _out23f10, _log23f10 = _run_wd23(60, [], run_exit=1)
+check("T23f10 dispatch failure x3 -> exit 1",
+      _rc23f10 == 1 and _log23f10.count("workflow run") == 3)
+_rc23f11, _out23f11, _log23f11 = _run_wd23(60, None)
+check("T23f11 unparseable runs list + stale -> rescue dispatch",
+      _rc23f11 == 0 and _log23f11.count("workflow run") == 1)
+_rc23f12, _out23f12, _log23f12 = _run_wd23(None, [])
+check("T23f12 missing last_poll + zero runs (list OK) -> rescue dispatch",
+      _rc23f12 == 0 and _log23f12.count("workflow run") == 1)
 
 print()
 print(f"TOTAL: {len(PASS)} passed, {len(FAIL)} failed")

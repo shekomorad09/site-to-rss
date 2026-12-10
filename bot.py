@@ -1376,6 +1376,15 @@ class Bot:
                 self._log_gaps(offset, updates)
                 for upd in updates:
                     total += self._handle_update(upd)
+                # Heartbeat (watchdog fix, Dec 2026): poll_loop() never set
+                # last_poll, so the tracked value stayed frozen and the
+                # watchdog fired on every tick. Stamp it on every
+                # *successful* fetch round (even with zero updates) so
+                # the 15-min sync commits a fresh value; a failed fetch
+                # round deliberately does NOT stamp it.
+                self.state["last_poll"] = datetime.now(timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ")
+                self.save_state()
                 rounds += 1
                 if max_rounds is not None and rounds >= max_rounds:
                     print(f"poll-loop: stopping after {rounds} round(s), "

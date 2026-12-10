@@ -4511,6 +4511,319 @@ check("T23g last_poll stamp round-trips through age_min; wrong format "
       _age23g is not None and _age23g < 2
       and _age23g_bad is None)
 
+# ------------------------------------------------------------------ T24
+# Heartbeat fix (10 Dec 2026, Claude arbitration): the getUpdates
+# client socket timeout must EXCEED the 30 s server hold, or every
+# empty long-poll round dies at exactly 30.0 s and last_poll never
+# stamps. The timeout is DERIVED from the hold actually passed
+# (getupdates_http_timeout), never a second magic number.
+import contextlib as _ctx24
+import io as _io24
+import time as _time24
+from http.server import (BaseHTTPRequestHandler as _BHR24,
+                         ThreadingHTTPServer as _THS24)
+
+# (أ) helper invariant: hold + 10, floored at 30.
+check("T24a getupdates_http_timeout: 0->30, 20->30, 30->40, 50->60",
+      botmod.getupdates_http_timeout(0) == 30
+      and botmod.getupdates_http_timeout(19) == 30
+      and botmod.getupdates_http_timeout(20) == 30
+      and botmod.getupdates_http_timeout(25) == 35
+      and botmod.getupdates_http_timeout(30) == 40
+      and botmod.getupdates_http_timeout(50) == 60
+      and botmod.POLL_CLIENT_TIMEOUT_MARGIN == 10)
+
+
+# (ب) per-method wiring (monkeypatched urlopen): only getUpdates
+# gets the derived timeout; everything else keeps the 30 s default.
+class _Resp24:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def read(self):
+        return self._payload
+
+
+_seen24 = []
+
+
+def _fake_urlopen24(req, timeout=None):
+    _seen24.append(timeout)
+    return _Resp24(b'{"ok": true, "result": []}')
+
+
+_orig_urlopen24 = botmod.urlopen
+botmod.urlopen = _fake_urlopen24
+try:
+    _api24 = botmod.BotAPI("dummy-token")
+    _api24.get_updates(0, 30)
+    _api24.get_updates(0)
+    _api24.get_updates(0, 50)
+    _api24.send_message(111, "hi")
+finally:
+    botmod.urlopen = _orig_urlopen24
+check("T24b wiring: get_updates(0,30)->40, (0)->30, (0,50)->60, "
+      "send_message->30",
+      _seen24 == [40, 30, 60, 30], f"seen={_seen24}")
+
+
+def _serve24(handler_cls):
+    srv = _THS24(("127.0.0.1", 0), handler_cls)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    return srv
+
+
+# (ج) mechanism, scaled down: server holds 2.0 s, then answers.
+# timeout=1 dies with a bare TimeoutError; timeout=3 succeeds.
+class _HoldHandler24(_BHR24):
+    def do_POST(self):
+        try:
+            _len = int(self.headers.get("Content-Length") or 0)
+            if _len:
+                self.rfile.read(_len)
+            _time24.sleep(2.0)
+            body = b'{"ok": true, "result": []}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def log_message(self, *a):
+        pass
+
+
+_srv24c = _serve24(_HoldHandler24)
+_api24c = botmod.BotAPI("dummy-token")
+_api24c.base = (f"http://127.0.0.1:{_srv24c.server_address[1]}"
+                f"/botdummy-token")
+_raised24c = None
+try:
+    _api24c.call("getUpdates", {"offset": 0, "timeout": 2},
+                 http_timeout=1)
+except TimeoutError as e:
+    _raised24c = e
+_resp24c = _api24c.call("getUpdates", {"offset": 0, "timeout": 2},
+                        http_timeout=3)
+_srv24c.shutdown()
+_srv24c.server_close()
+check("T24c hold 2.0s: timeout=1 raises bare TimeoutError, "
+      "timeout=3 returns payload",
+      type(_raised24c) is TimeoutError
+      and _resp24c == {"ok": True, "result": []})
+
+
+# (د) slow integration (~31 s): the REAL bug at full scale — a local
+# server sleeping 31 s before answering []; get_updates(0, 30) must
+# return [] without raising. The existing trial stub caps its hold
+# at min(timeout, 5) and CANNOT catch this bug, so this test uses
+# its own server. Gated behind RSS_SLOW_TESTS=1 so CI does not pay
+# the 31 s; run it manually before merge.
+if os.environ.get("RSS_SLOW_TESTS") == "1":
+    class _SlowHandler24(_BHR24):
+        def do_POST(self):
+            try:
+                _len = int(self.headers.get("Content-Length") or 0)
+                if _len:
+                    self.rfile.read(_len)
+                _time24.sleep(31)
+                body = b'{"ok": true, "result": []}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def log_message(self, *a):
+            pass
+
+    _srv24d = _serve24(_SlowHandler24)
+    _api24d = botmod.BotAPI("dummy-token")
+    _api24d.base = (f"http://127.0.0.1:{_srv24d.server_address[1]}"
+                    f"/botdummy-token")
+    _t24d = _time24.monotonic()
+    _raised24d = None
+    _res24d = None
+    try:
+        _res24d = _api24d.get_updates(0, 30)
+    except Exception as e:
+        _raised24d = e
+    _el24d = _time24.monotonic() - _t24d
+    _srv24d.shutdown()
+    _srv24d.server_close()
+    check("T24d slow: get_updates(0,30) survives a 31 s hold",
+          _raised24d is None and _res24d == []
+          and 30 < _el24d < 60, f"elapsed={_el24d:.1f}s")
+else:
+    check("T24d slow: get_updates(0,30) survives a 31 s hold",
+          True, "skipped (set RSS_SLOW_TESTS=1 to run)")
+
+
+# (هـ) stamp semantics with the REAL exception type: empty rounds
+# stamp last_poll and advance; a TimeoutError round does NOT stamp,
+# does not advance the offset, logs the failure, and retries after
+# the sleep (extends T20b/T23c, which use RuntimeError).
+_loop_state24e = os.path.join(TMP, "loop-state-24e.json")
+with open(_loop_state24e, "w", encoding="utf-8") as fh:
+    json.dump({"offset": 9401, "allowed_chat_ids": [111],
+               "last_check": None, "last_poll": None}, fh)
+api_ok24e = _LoopAPI([[], []])
+b_ok24e = botmod.Bot(api_ok24e, env={}, state_file=_loop_state24e)
+n_ok24e = b_ok24e.poll_loop(max_rounds=2)
+_disk24e = json.load(open(_loop_state24e, encoding="utf-8"))
+
+
+class _TimeoutAPI24(FakeAPI):
+    def get_updates(self, offset, timeout=0):
+        raise TimeoutError("The read operation timed out")
+
+
+_loop_state24e2 = os.path.join(TMP, "loop-state-24e2.json")
+with open(_loop_state24e2, "w", encoding="utf-8") as fh:
+    json.dump({"offset": 9401, "allowed_chat_ids": [111],
+               "last_check": None,
+               "last_poll": "2026-01-01T00:00:00Z"}, fh)
+api_to24e = _TimeoutAPI24()
+b_to24e = botmod.Bot(api_to24e, env={}, state_file=_loop_state24e2)
+_orig_sleep24e = botmod.time.sleep
+
+
+def _raise_once24e(s):
+    raise RuntimeError("stop-test")
+
+
+botmod.time.sleep = _raise_once24e
+_raised24e = None
+_buf24e = _io24.StringIO()
+try:
+    with _ctx24.redirect_stdout(_buf24e):
+        b_to24e.poll_loop(max_rounds=5)
+except RuntimeError as e:
+    _raised24e = e
+finally:
+    botmod.time.sleep = _orig_sleep24e
+_disk24e2 = json.load(open(_loop_state24e2, encoding="utf-8"))
+check("T24e empty rounds stamp last_poll; TimeoutError round does "
+      "NOT stamp, keeps offset, logs + retries",
+      n_ok24e == 0 and len(api_ok24e.timeouts) == 2
+      and _last_poll_age23(_loop_state24e) is not None
+      and _last_poll_age23(_loop_state24e) < 2
+      and str(_raised24e) == "stop-test"
+      and _disk24e2.get("last_poll") == "2026-01-01T00:00:00Z"
+      and _disk24e2.get("offset") == 9401
+      and "getUpdates failed" in _buf24e.getvalue()
+      and "timed out" in _buf24e.getvalue())
+
+
+# (و) per-operation semantics guard: headers immediately, body bytes
+# 1 s apart for ~5 s total; client timeout=3 must still succeed —
+# urlopen's timeout is per socket operation, not a total deadline.
+class _TrickleHandler24(_BHR24):
+    def do_POST(self):
+        try:
+            _len = int(self.headers.get("Content-Length") or 0)
+            if _len:
+                self.rfile.read(_len)
+            body = b'{"ok": true, "result": []}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            for i in range(0, len(body), 6):
+                self.wfile.write(body[i:i + 6])
+                self.wfile.flush()
+                _time24.sleep(1.0)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def log_message(self, *a):
+        pass
+
+
+_srv24f = _serve24(_TrickleHandler24)
+_api24f = botmod.BotAPI("dummy-token")
+_api24f.base = (f"http://127.0.0.1:{_srv24f.server_address[1]}"
+                f"/botdummy-token")
+_t24f = _time24.monotonic()
+_resp24f = _api24f.call("getUpdates", {"offset": 0, "timeout": 2},
+                        http_timeout=3)
+_el24f = _time24.monotonic() - _t24f
+_srv24f.shutdown()
+_srv24f.server_close()
+check("T24f trickle body (~5 s, 1 s gaps) succeeds with timeout=3",
+      _resp24f == {"ok": True, "result": []} and _el24f > 4,
+      f"elapsed={_el24f:.1f}s")
+
+
+# (ز) call() still does NOT retry on TimeoutError — pins the
+# 429-only retry rule.
+_hits24g = []
+
+
+class _CountHoldHandler24(_BHR24):
+    def do_POST(self):
+        _hits24g.append(1)
+        try:
+            _len = int(self.headers.get("Content-Length") or 0)
+            if _len:
+                self.rfile.read(_len)
+            _time24.sleep(2.0)
+            body = b'{"ok": true, "result": []}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def log_message(self, *a):
+        pass
+
+
+_srv24g = _serve24(_CountHoldHandler24)
+_api24g = botmod.BotAPI("dummy-token")
+_api24g.base = (f"http://127.0.0.1:{_srv24g.server_address[1]}"
+                f"/botdummy-token")
+_raised24g = None
+try:
+    _api24g.call("getUpdates", {"offset": 0, "timeout": 2},
+                 http_timeout=1)
+except TimeoutError as e:
+    _raised24g = e
+_srv24g.shutdown()
+_srv24g.server_close()
+check("T24g call() does not retry on TimeoutError (exactly 1 "
+      "request)",
+      type(_raised24g) is TimeoutError and len(_hits24g) == 1,
+      f"requests={len(_hits24g)}")
+
+
+# (ح) state-file write safety (Claude correction 3): save_json_path
+# writes a temp file and os.replace()s it — a crash mid-write can
+# never leave a half-written state file, and no temp file is left
+# behind.
+_state24h = os.path.join(TMP, "atomic-24h.json")
+botmod.save_json_path(_state24h, {"offset": 1, "last_poll": "x"})
+botmod.save_json_path(_state24h, {"offset": 2, "last_poll": "y"})
+_left24h = [f for f in os.listdir(TMP)
+            if f.startswith("atomic-24h.json.") and f.endswith(".tmp")]
+check("T24h save_json_path is atomic (temp + os.replace, no tmp "
+      "left, valid JSON)",
+      json.load(open(_state24h, encoding="utf-8"))["offset"] == 2
+      and _left24h == [])
+
 print()
 print(f"TOTAL: {len(PASS)} passed, {len(FAIL)} failed")
 print(f"PASS {len(PASS)} / FAIL {len(FAIL)}")

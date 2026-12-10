@@ -96,11 +96,12 @@ jobs:
           print(f"{len(active)} {oldest} {last_end} {latest_status}")
           '); then
               LIST_OK=1
-              set -- $PARSED
-              ACTIVE=$1
-              OLDEST_MIN=$2
-              LAST_END_MIN=$3
-              LATEST_STATUS=$4
+              # No word-splitting on $PARSED (SC2086): fields are
+              # space-separated, so cut them out explicitly.
+              ACTIVE=$(printf '%s' "$PARSED" | cut -d' ' -f1)
+              OLDEST_MIN=$(printf '%s' "$PARSED" | cut -d' ' -f2)
+              LAST_END_MIN=$(printf '%s' "$PARSED" | cut -d' ' -f3)
+              LATEST_STATUS=$(printf '%s' "$PARSED" | cut -d' ' -f4)
             fi
           fi
           if [ "$LIST_OK" = "0" ]; then

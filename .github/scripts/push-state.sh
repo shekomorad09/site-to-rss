@@ -1,11 +1,19 @@
 #!/usr/bin/env bash
-# Commit + push repo state safely. NEVER silently drops a push:
-# on a rebase conflict, bot-state.json is merged field-by-field
-# (merge-state.py: newest last_check/last_poll/last_check_attempt/
-# offset from either side wins) and seen.json is merged the same
-# way (merge-seen.py: union of guids, newest seen_at per guid),
-# and the completion marker .github/last-check-completed is merged
-# as newest VALID window string wins (B2 — a stale marker must never
+# Commit + push repo state safely. NEVER silently drops a push and
+# NEVER silently regresses state: BEFORE committing, the working-tree
+# bot-state.json / seen.json are ALWAYS merged field-by-field with
+# origin/main's versions (merge-state.py: newest last_check/last_poll/
+# last_check_attempt/offset from either side wins; merge-seen.py:
+# union of guids, newest seen_at per guid). Always-merge is required
+# because a clean fast-forward merges nothing: the poll loop's local
+# state is seeded once at run start and sync-loop-state.sh copies it
+# over the tracked file every 15 min, so the second sync after a
+# check-feeds push used to overwrite the merged state with stale
+# last_check / seen guids and fast-forward — silent regression,
+# duplicate re-posts (12 Dec 2026). The same field-wise merge runs
+# again on a rebase conflict below, as a race backstop; the
+# completion marker .github/last-check-completed is merged there as
+# newest VALID window string wins (B2 — a stale marker must never
 # un-record a completed window, and a malformed value must never win);
 # any other conflicted file keeps the UPSTREAM version; the push is
 # then retried. If the push still fails after 3 attempts the job
@@ -21,6 +29,38 @@ MSG="${1:-Update state}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 git config user.name "site-to-rss bot"
 git config user.email "actions@github.com"
+# Always-merge pre-step (see header): fetch origin/main and merge its
+# bot-state.json / seen.json into the working tree BEFORE committing,
+# so a stale working-tree copy can never fast-forward over newer
+# state. Ours = working tree (this run), theirs = origin/main — the
+# same argument order as the rebase-conflict merge below. A fetch
+# failure is fatal: never push unmerged state.
+if ! git fetch origin main; then
+  echo "::error::push-state: git fetch origin main failed — refusing to push unmerged state"
+  exit 1
+fi
+premerge_state() {
+  # $1 = tracked file, $2 = merge script, $3 = temp-file tag
+  if ! git cat-file -e "origin/main:$1" 2>/dev/null; then
+    echo "push-state: $1 not on origin/main yet — nothing to pre-merge"
+    return 0
+  fi
+  if [ ! -f "$1" ]; then
+    echo "::warning::push-state: $1 missing from working tree — restoring origin/main version"
+    git show "origin/main:$1" > "$1"
+    return 0
+  fi
+  cp "$1" "/tmp/push-state-$3-ours.json"
+  git show "origin/main:$1" > "/tmp/push-state-$3-theirs.json"
+  if ! python3 "$SCRIPT_DIR/$2" \
+      "/tmp/push-state-$3-ours.json" "/tmp/push-state-$3-theirs.json" \
+      "$1"; then
+    echo "::error::push-state: pre-merge of $1 with origin/main failed"
+    exit 1
+  fi
+}
+premerge_state bot-state.json merge-state.py state
+premerge_state seen.json merge-seen.py seen
 git add -A
 if git diff --cached --quiet; then
   echo "push-state: nothing to commit"

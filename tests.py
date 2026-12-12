@@ -146,6 +146,15 @@ Tests:
       handoff grace, and a 3-attempt rescue dispatch (live/330/-1);
       the step-1 decision logic is tested by running the YAML's own run
       block with a stubbed gh (same convention as T22f).
+  T25 always-merge pre-step in push-state.sh (12 Dec 2026 duplicates
+      defect): before committing, push-state.sh fetches origin/main
+      and merges bot-state.json / seen.json field-wise with it, so the
+      poll loop's stale local copy (synced every 15 min) can never
+      fast-forward over a check-feeds push and regress last_check /
+      seen guids on the second sync; symmetric max(offset) / newest
+      last_poll case; a stale overwrite merging back to exactly
+      origin is a nothing-to-commit no-op; a fetch failure exits
+      non-zero before committing. Local bare remotes only.
 """
 import json
 import os
@@ -4823,6 +4832,199 @@ check("T24h save_json_path is atomic (temp + os.replace, no tmp "
       "left, valid JSON)",
       json.load(open(_state24h, encoding="utf-8"))["offset"] == 2
       and _left24h == [])
+
+# ------------------------------------------------------------------ T25
+# Always-merge pre-step in push-state.sh (12 Dec 2026 duplicates
+# defect): the poll loop's local state is seeded once at run start
+# and sync-loop-state.sh copies it over the tracked bot-state.json
+# every 15 min (bot.py's save_state likewise rewrites seen.json from
+# stale in-memory state). The first sync after a check-feeds push
+# conflicts on rebase and merges correctly, but the NEXT sync
+# overwrote the merged files with the stale local copies and
+# fast-forwarded — last_check / seen guids silently regressed and
+# items re-posted. push-state.sh now fetches origin/main and merges
+# bot-state.json / seen.json field-wise BEFORE committing, every
+# time. Built with a local bare remote (T17o pattern), no network.
+def _write_state25(path, data):
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2,
+                  sort_keys=True)
+        fh.write("\n")
+
+
+def _second_sync25(seed_state, seed_seen, origin_state, origin_seen,
+                   syncs):
+    """Bare origin + seed push; `work` clones at the seed (the poll
+    loop runner), `other` then advances origin (check-feeds), and
+    each (state, seen) in `syncs` is written over work's tracked
+    files (the stale local copy) followed by one push-state.sh run.
+    Returns (rcs, final_state, final_seen, n_origin_commits, log)
+    with the finals read from the bare origin itself."""
+    base = tempfile.mkdtemp(prefix="rss-t25-ps-", dir=TMP)
+    bare = os.path.join(base, "origin.git")
+    env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+               GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+
+    def git(*args, cwd=None):
+        return subprocess.run(["git"] + list(args), cwd=cwd, env=env,
+                              check=True, capture_output=True,
+                              text=True)
+
+    git("init", "--bare", "-q", bare)
+    seed = os.path.join(base, "seed")
+    git("init", "-q", "-b", "main", seed)
+    git("remote", "add", "origin", bare, cwd=seed)
+    _write_state25(os.path.join(seed, "bot-state.json"), seed_state)
+    _write_state25(os.path.join(seed, "seen.json"), seed_seen)
+    git("add", "-A", cwd=seed)
+    git("commit", "-q", "-m", "seed", cwd=seed)
+    git("push", "-q", "origin", "main", cwd=seed)
+    work = os.path.join(base, "work")
+    git("clone", "-q", "-b", "main", bare, work)
+    if origin_state is not None:
+        other = os.path.join(base, "other")
+        git("clone", "-q", "-b", "main", bare, other)
+        _write_state25(os.path.join(other, "bot-state.json"),
+                       origin_state)
+        _write_state25(os.path.join(other, "seen.json"), origin_seen)
+        git("add", "-A", cwd=other)
+        git("commit", "-q", "-m", "check-feeds advance", cwd=other)
+        git("push", "-q", "origin", "main", cwd=other)
+    rcs, log = [], ""
+    for i, (st, sn) in enumerate(syncs):
+        _write_state25(os.path.join(work, "bot-state.json"), st)
+        _write_state25(os.path.join(work, "seen.json"), sn)
+        r = subprocess.run(
+            ["bash", os.path.join(SRC, ".github", "scripts",
+                                  "push-state.sh"),
+             f"Loop state sync {i + 1}"],
+            cwd=work, env=_stub_env(), capture_output=True, text=True,
+            timeout=60)
+        rcs.append(r.returncode)
+        log += r.stdout + r.stderr
+    final_state = json.loads(
+        git("--git-dir", bare, "show", "main:bot-state.json").stdout)
+    final_seen = json.loads(
+        git("--git-dir", bare, "show", "main:seen.json").stdout)
+    n_commits = int(git("--git-dir", bare, "rev-list", "--count",
+                        "main").stdout.strip())
+    return rcs, final_state, final_seen, n_commits, log
+
+
+# (أ) Second-push regression: origin has newer last_check + seen
+# guids (check-feeds), the loop's stale local copy is synced twice.
+# The loop's own progress (offset, last_poll) must survive too.
+_seed25a = {"offset": 100, "allowed_chat_ids": [111],
+            "last_check": "2026-12-12T06:00:00Z",
+            "last_check_attempt": "2026-12-12T06:00:00Z",
+            "last_poll": "2026-12-12T06:05:00Z"}
+_seed_seen25a = {"guids": ["g-old"],
+                 "seen_at": {"g-old": "2026-12-12T06:00:00Z"},
+                 "last_check": "2026-12-12T06:00:00Z"}
+_rcs25a, _fin25a, _fin_seen25a, _n25a, _log25a = _second_sync25(
+    _seed25a, _seed_seen25a,
+    dict(_seed25a, last_check="2026-12-12T08:00:00Z",
+         last_check_attempt="2026-12-12T08:00:00Z"),
+    {"guids": ["g-new1", "g-new2", "g-old"],
+     "seen_at": {"g-new1": "2026-12-12T08:00:00Z",
+                 "g-new2": "2026-12-12T08:00:00Z",
+                 "g-old": "2026-12-12T06:00:00Z"},
+     "last_check": "2026-12-12T08:00:00Z"},
+    [(dict(_seed25a, offset=105,
+           last_poll="2026-12-12T08:10:00Z"), _seed_seen25a),
+     (dict(_seed25a, offset=107,
+           last_poll="2026-12-12T08:25:00Z"), _seed_seen25a)])
+check("T25a push-state second sync: stale local copy cannot regress "
+      "last_check / seen guids (union kept, loop offset+last_poll "
+      "kept)",
+      _rcs25a == [0, 0]
+      and {"g-old", "g-new1", "g-new2"}
+      <= set(_fin_seen25a.get("guids") or [])
+      and _fin25a["last_check"] == "2026-12-12T08:00:00Z"
+      and _fin_seen25a["last_check"] == "2026-12-12T08:00:00Z"
+      and _fin25a["offset"] == 107
+      and _fin25a["last_poll"] == "2026-12-12T08:25:00Z",
+      f"rcs={_rcs25a} state={_fin25a} seen={_fin_seen25a}")
+
+# (ب) Symmetric: origin has the newer offset / last_poll, the
+# working tree is stale on those but carries the newer last_check.
+_rcs25b, _fin25b, _fin_seen25b, _n25b, _log25b = _second_sync25(
+    _seed25a, _seed_seen25a,
+    dict(_seed25a, offset=200,
+         last_poll="2026-12-12T09:00:00Z"),
+    _seed_seen25a,
+    [(dict(_seed25a, offset=105,
+           last_check="2026-12-12T08:30:00Z",
+           last_poll="2026-12-12T07:00:00Z"), _seed_seen25a),
+     (dict(_seed25a, offset=106,
+           last_check="2026-12-12T08:30:00Z",
+           last_poll="2026-12-12T07:15:00Z"), _seed_seen25a)])
+check("T25b push-state second sync: origin max(offset) + newest "
+      "last_poll survive a stale working tree, its newer last_check "
+      "kept",
+      _rcs25b == [0, 0]
+      and _fin25b["offset"] == 200
+      and _fin25b["last_poll"] == "2026-12-12T09:00:00Z"
+      and _fin25b["last_check"] == "2026-12-12T08:30:00Z",
+      f"rcs={_rcs25b} state={_fin25b}")
+
+# (ج) Merged state equals origin: a stale overwrite of an up-to-date
+# clone merges back to exactly origin's files — nothing to commit,
+# exit 0, no new commit on origin.
+_newer25c = dict(_seed25a, offset=200,
+                 last_check="2026-12-12T08:00:00Z",
+                 last_check_attempt="2026-12-12T08:00:00Z",
+                 last_poll="2026-12-12T09:00:00Z")
+_newer_seen25c = {"guids": ["g-new1", "g-old"],
+                  "seen_at": {"g-new1": "2026-12-12T08:00:00Z",
+                              "g-old": "2026-12-12T06:00:00Z"},
+                  "last_check": "2026-12-12T08:00:00Z"}
+_rcs25c, _fin25c, _fin_seen25c, _n25c, _log25c = _second_sync25(
+    _newer25c, _newer_seen25c, None, None,
+    [(_seed25a, _seed_seen25a)])
+check("T25c push-state: stale overwrite merging back to origin is a "
+      "no-op (nothing to commit, no new origin commit)",
+      _rcs25c == [0] and _n25c == 1
+      and "nothing to commit" in _log25c
+      and _fin25c == _newer25c and _fin_seen25c == _newer_seen25c,
+      f"rcs={_rcs25c} commits={_n25c} state={_fin25c}")
+
+# (د) Fetch failure is loud and fatal BEFORE any commit: never push
+# (or even commit) unmerged state.
+_base25d = tempfile.mkdtemp(prefix="rss-t25-fetch-", dir=TMP)
+_repo25d = os.path.join(_base25d, "work")
+_env25d = dict(os.environ, GIT_AUTHOR_NAME="t",
+               GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
+               GIT_COMMITTER_EMAIL="t@t")
+subprocess.run(["git", "init", "-q", "-b", "main", _repo25d],
+               check=True, capture_output=True, env=_env25d)
+subprocess.run(["git", "-C", _repo25d, "remote", "add", "origin",
+                os.path.join(_base25d, "no-such-remote.git")],
+               check=True, capture_output=True, env=_env25d)
+_write_state25(os.path.join(_repo25d, "bot-state.json"), _seed25a)
+_write_state25(os.path.join(_repo25d, "seen.json"), _seed_seen25a)
+subprocess.run(["git", "-C", _repo25d, "add", "-A"], check=True,
+               capture_output=True, env=_env25d)
+subprocess.run(["git", "-C", _repo25d, "commit", "-q", "-m", "seed"],
+               check=True, capture_output=True, env=_env25d)
+_head25d = subprocess.run(["git", "-C", _repo25d, "rev-parse", "HEAD"],
+                          check=True, capture_output=True,
+                          text=True, env=_env25d).stdout.strip()
+_write_state25(os.path.join(_repo25d, "bot-state.json"),
+               dict(_seed25a, offset=105))
+_r25d = subprocess.run(
+    ["bash", os.path.join(SRC, ".github", "scripts", "push-state.sh"),
+     "Loop state sync"], cwd=_repo25d, env=_stub_env(),
+    capture_output=True, text=True, timeout=60)
+_head25d_after = subprocess.run(
+    ["git", "-C", _repo25d, "rev-parse", "HEAD"], check=True,
+    capture_output=True, text=True, env=_env25d).stdout.strip()
+check("T25d push-state: fetch failure exits non-zero before "
+      "committing (never pushes unmerged state)",
+      _r25d.returncode != 0 and _head25d_after == _head25d
+      and "git fetch origin main failed" in
+      (_r25d.stdout + _r25d.stderr),
+      f"rc={_r25d.returncode} head_moved={_head25d_after != _head25d}")
 
 print()
 print(f"TOTAL: {len(PASS)} passed, {len(FAIL)} failed")

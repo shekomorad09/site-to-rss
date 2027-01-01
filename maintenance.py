@@ -2,7 +2,13 @@
 """Weekly maintenance for site-to-rss (see weekly-maintenance.yml,
 Sundays 07:00 UTC).
 
-- Prune seen.json: keep only the newest 200 guids. "Newest" is
+- Prune seen.json: keep only the newest 200 guids (KEEP; the same
+  bound merge-seen.py enforces after every push-state merge, so the
+  always-merge cannot resurrect pruned guids). A guid with a pending
+  deliveries entry is never pruned and deliveries entries are never
+  dropped by pruning — the per-chat "sent" record is the duplicate
+  guard for an in-flight delivery. Bound: len(guids) <= KEEP +
+  (pending delivery guids). "Newest" is
   decided by the seen_at timestamps in the v2 format
   ({"guids": [...], "seen_at": {guid: "ISO UTC ts"}, "deliveries":
   {...}, ...}); a guid with no seen_at entry counts as the oldest.
@@ -10,7 +16,8 @@ Sundays 07:00 UTC).
   tail of the stored list order — list order is NOT a reliable age
   signal (the guids list is stored sorted, which says nothing about
   which entry is newest). Pruned guids are also dropped from
-  seen_at and deliveries. The file's structure is preserved as-is:
+  seen_at (deliveries are preserved whole). The file's structure
+  is preserved as-is:
   a bare list or a per-source dict {key: [guids]} are handled the
   same way. Nothing is rewritten unless something was actually pruned.
 - Refresh the "## Status" section in README.md with the last
@@ -25,12 +32,13 @@ import re
 from datetime import datetime, timezone
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# Keep in sync with .github/scripts/merge-seen.py KEEP (T26 checks).
 KEEP = 200
 # A guid with no seen_at entry counts as the oldest.
 EPOCH = "1970-01-01T00:00:00Z"
 
 
-def prune_guids(guids, seen_at=None, keep=KEEP):
+def prune_guids(guids, seen_at=None, keep=KEEP, protect=frozenset()):
     """Dedupe, keep only the newest `keep` entries.
 
     With seen_at (v2 dict): keep the `keep` guids with the NEWEST
@@ -41,12 +49,16 @@ def prune_guids(guids, seen_at=None, keep=KEEP):
     stored list order (the old behaviour).
     """
     deduped = list(dict.fromkeys(guids))
+    protected = set(protect) & set(deduped)
     if seen_at is None:
-        return deduped[-keep:] if len(deduped) > keep else deduped
+        if len(deduped) <= keep:
+            return deduped
+        return [g for g in deduped
+                if g in protected or g in set(deduped[-keep:])]
     if len(deduped) <= keep:
         return sorted(deduped)
     ranked = sorted(deduped, key=lambda g: seen_at.get(g) or EPOCH)
-    return sorted(ranked[-keep:])
+    return sorted(set(ranked[-keep:]) | protected)
 
 
 def prune_seen(data, keep=KEEP):
@@ -66,17 +78,20 @@ def prune_seen(data, keep=KEEP):
             seen_at = data.get("seen_at")
             if not isinstance(seen_at, dict):
                 seen_at = None
-            new = prune_guids(data["guids"], seen_at, keep=keep)
+            deliveries = data.get("deliveries")
+            protect = (set(deliveries)
+                       if isinstance(deliveries, dict) else set())
+            new = prune_guids(data["guids"], seen_at, keep=keep,
+                              protect=protect)
             kept = set(new)
             out = dict(data)
             out["guids"] = new
             if isinstance(data.get("seen_at"), dict):
                 out["seen_at"] = {g: ts for g, ts in
                                   data["seen_at"].items() if g in kept}
-            if isinstance(data.get("deliveries"), dict):
-                out["deliveries"] = {d: v for d, v in
-                                     data["deliveries"].items()
-                                     if d in kept}
+            # deliveries preserved whole: a pending per-chat "sent"
+            # record must survive pruning or that chat could be
+            # re-sent the same item (duplicate).
             return out, len(data["guids"]) - len(new)
         # per-source dict: {key: [guids, ...]} — prune each list
         out, removed = {}, 0

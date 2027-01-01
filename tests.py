@@ -155,6 +155,10 @@ Tests:
       last_poll case; a stale overwrite merging back to exactly
       origin is a nothing-to-commit no-op; a fetch failure exits
       non-zero before committing. Local bare remotes only.
+  T26 FeedPulse hardening (1 Jan 2027): seen pruning bound enforced
+      after the merge union (origin cannot resurrect pruned guids),
+      COMSS 20116/22179/23381 anti-reappearance, pending-delivery
+      protection, KEEP sync, public-log print guard.
 """
 import json
 import os
@@ -749,11 +753,13 @@ _v2 = {"guids": list(_guids_251), "seen_at": dict(_seen_at_251),
                       "g-100": {"111": "sent"}},
        "last_check": "2026-12-08T00:00:00Z"}
 _new_v2, _rem_v2 = maint.prune_seen(_v2)
-check("T11i prune_seen v2 prunes guids+seen_at+deliveries consistently",
-      _rem_v2 == 51 and len(_new_v2["guids"]) == 200
+check("T11i prune_seen v2: newest 200 + pending-delivery guid kept, "
+      "deliveries preserved whole",
+      _rem_v2 == 50 and len(_new_v2["guids"]) == 201
       and "aaa-first" in _new_v2["guids"]
+      and "g-000" in _new_v2["guids"]
       and set(_new_v2["seen_at"]) == set(_new_v2["guids"])
-      and "g-000" not in _new_v2["deliveries"]
+      and "g-000" in _new_v2["deliveries"]
       and "aaa-first" in _new_v2["deliveries"]
       and "g-100" in _new_v2["deliveries"]
       and _new_v2["last_check"] == "2026-12-08T00:00:00Z",
@@ -2141,14 +2147,16 @@ _write_json("seen.json", _v2j)
 maint.main()
 _after_j = json.load(open(os.path.join(TMP, "seen.json"),
                           encoding="utf-8"))
-check("T16j maintenance.main prunes >200 to 200 newest by seen_at",
-      len(_after_j["guids"]) == 200
+check("T16j maintenance.main prunes >200 to 200 newest by seen_at "
+      "(+ pending-delivery guid g-000 protected)",
+      len(_after_j["guids"]) == 201
       and "aaa-first" in _after_j["guids"]
-      and "g-000" not in _after_j["guids"]
+      and "g-000" in _after_j["guids"]
       and "g-050" not in _after_j["guids"]
       and "g-051" in _after_j["guids"]
       and set(_after_j["seen_at"]) == set(_after_j["guids"])
-      and _after_j["deliveries"] == {"aaa-first": {"111": "sent"}}
+      and _after_j["deliveries"] == {"g-000": {"111": "sent"},
+                                     "aaa-first": {"111": "sent"}}
       and not os.path.exists(os.path.join(TMP, "seen.json.tmp")),
       f"kept={len(_after_j['guids'])}")
 
@@ -5025,6 +5033,98 @@ check("T25d push-state: fetch failure exits non-zero before "
       and "git fetch origin main failed" in
       (_r25d.stdout + _r25d.stderr),
       f"rc={_r25d.returncode} head_moved={_head25d_after != _head25d}")
+
+# ------------------------------------------------------------------ T26
+# FeedPulse hardening (1 Jan 2027): safe seen pruning + public-log
+# cleanup. The always-merge in push-state.sh used to resurrect pruned
+# guids from origin, defeating weekly pruning; merge-seen.py now
+# prunes AFTER the union (newest KEEP=200 + pending-delivery guids
+# protected, deliveries never dropped). COMSS items 20116 / 22179 /
+# 23381 (the ones that repeated in Dec 2026) are covered by name.
+_COMSS = [f"https://www.comss.ru/page.php?id={i}"
+          for i in (20116, 22179, 23381)]
+# 500 guids: 497 old fillers + the 3 COMSS items as the NEWEST seen.
+_old26 = {f"https://example.com/old-{i:03d}":
+          f"2026-11-{(i % 28) + 1:02d}T{i % 24:02d}:00:00Z"
+          for i in range(497)}
+_seen26 = dict(_old26)
+for _j, _g in enumerate(_COMSS):
+    _seen26[_g] = f"2026-12-2{5 + _j}T18:30:23Z"
+_full26 = {"guids": sorted(_seen26), "seen_at": dict(_seen26),
+           "last_check": "2026-12-27T18:30:23Z"}
+_pruned26, _rem26 = maint.prune_seen(_full26)
+check("T26a prune bound: 500 -> 200 newest, COMSS 20116/22179/23381 kept",
+      len(_pruned26["guids"]) == 200 and _rem26 == 300
+      and all(g in _pruned26["guids"] for g in _COMSS)
+      and set(_pruned26["seen_at"]) == set(_pruned26["guids"]),
+      f"kept={len(_pruned26['guids'])} removed={_rem26}")
+# Anti-resurrection: merging the pruned file (ours) with the FULL
+# stale origin copy (theirs) must NOT bring pruned guids back.
+_o26 = os.path.join(TMP, "t26-ours.json")
+_t26p = os.path.join(TMP, "t26-theirs.json")
+_m26 = os.path.join(TMP, "t26-out.json")
+json.dump(_pruned26, open(_o26, "w", encoding="utf-8"))
+json.dump(_full26, open(_t26p, "w", encoding="utf-8"))
+_r26 = _sp.run([sys.executable, _merge_seen, _o26, _t26p, _m26],
+               capture_output=True, text=True)
+_merged26 = json.load(open(_m26, encoding="utf-8"))
+check("T26b merge-seen post-union prune: origin cannot resurrect "
+      "pruned guids, COMSS 20116/22179/23381 survive",
+      _r26.returncode == 0 and len(_merged26["guids"]) == 200
+      and all(g in _merged26["guids"] for g in _COMSS)
+      and _merged26["guids"] == _pruned26["guids"],
+      f"merged={len(_merged26['guids'])}")
+# Pending delivery protection: even the OLDEST guid (COMSS 22179 with
+# an in-flight per-chat delivery) is never pruned, in both pruners,
+# and its deliveries record survives whole.
+_pend26 = {"guids": sorted(_seen26), "seen_at": dict(_seen26),
+           "deliveries": {_COMSS[1]: {"111": "sent"}},
+           "last_check": "2026-12-27T18:30:23Z"}
+_oldest26 = dict(_pend26)
+_oldest26["seen_at"] = dict(_seen26, **{_COMSS[1]: "2020-01-01T00:00:00Z"})
+_pruned_p26, _ = maint.prune_seen(_oldest26)
+json.dump(_oldest26, open(_o26, "w", encoding="utf-8"))
+json.dump({"guids": [], "seen_at": {}}, open(_t26p, "w", encoding="utf-8"))
+_r26c = _sp.run([sys.executable, _merge_seen, _o26, _t26p, _m26],
+                capture_output=True, text=True)
+_merged_p26 = json.load(open(_m26, encoding="utf-8"))
+check("T26c pending-delivery COMSS 22179 never pruned (oldest seen_at), "
+      "deliveries record preserved, bound = 200 + 1 protected",
+      _COMSS[1] in _pruned_p26["guids"]
+      and len(_pruned_p26["guids"]) == 201
+      and _pruned_p26["deliveries"] == {_COMSS[1]: {"111": "sent"}}
+      and _r26c.returncode == 0
+      and _COMSS[1] in _merged_p26["guids"]
+      and len(_merged_p26["guids"]) == 201
+      and _merged_p26["deliveries"] == {_COMSS[1]: {"111": "sent"}},
+      f"maint={len(_pruned_p26['guids'])} merge={len(_merged_p26['guids'])}")
+# Floor: at or under KEEP nothing is pruned (seen never regresses
+# below the safe floor through pruning).
+_small26 = {"guids": list(_COMSS), "seen_at":
+            {g: _seen26[g] for g in _COMSS}}
+_pruned_s26, _rem_s26 = maint.prune_seen(_small26)
+check("T26d under the floor: COMSS 20116/22179/23381 all kept, 0 removed",
+      _rem_s26 == 0 and sorted(_pruned_s26["guids"]) == sorted(_COMSS))
+# KEEP stays in sync between the two pruners.
+_merge_src26 = open(_merge_seen, encoding="utf-8").read()
+check("T26e KEEP bound identical in maintenance.py and merge-seen.py (200)",
+      maint.KEEP == 200 and "\nKEEP = 200" in _merge_src26)
+# Public-log cleanup: no print/echo in shipped code emits a chat id
+# value or card/message text. Source-level guard (the live-log
+# inspection is done on a real Actions run, outside the suite).
+_log_src26 = ""
+for _p26 in ("bot.py", "generate_feed.py", "maintenance.py",
+             os.path.join(".github", "scripts", "stub-telegram.py")):
+    _log_src26 += open(os.path.join(SRC, _p26), encoding="utf-8").read()
+_prints26 = [ln for ln in _log_src26.splitlines() if "print(" in ln]
+check("T26f public logs: no print emits chat_id value or message text",
+      not any("chat_id" in ln and "{" in ln for ln in _prints26)
+      and not any("params.get('text')" in ln and ":80" in ln
+                  for ln in _prints26)
+      and "value withheld from public log" in _log_src26
+      and "post failed {it['link']}: {e}" in _log_src26,
+      f"prints={len(_prints26)}")
+
 
 print()
 print(f"TOTAL: {len(PASS)} passed, {len(FAIL)} failed")

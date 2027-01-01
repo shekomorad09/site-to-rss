@@ -19,6 +19,19 @@ Merge rules (seen.json v2 format):
   last_check,
   last_check_attempt — the max wins (plain string comparison works
                      for ISO UTC timestamps).
+  pruning          — AFTER the union, guids are pruned to the newest
+                     KEEP (200) by seen_at, so the always-merge in
+                     push-state.sh can no longer resurrect pruned
+                     guids and defeat the weekly pruning (the bound
+                     is enforced on every merge, not just weekly).
+                     A guid with a pending deliveries entry is NEVER
+                     pruned (its per-chat "sent" record is the
+                     duplicate guard for an in-flight delivery), and
+                     deliveries entries themselves are never dropped
+                     here. Bound: len(guids) <= KEEP + (pending
+                     delivery guids), and pruning never takes the
+                     file below KEEP entries. Keep KEEP in sync with
+                     maintenance.py.
   Any other key    — preserved from theirs, then ours-wins for
                      unknown keys (mirrors merge-state.py).
 
@@ -30,6 +43,9 @@ import os
 import sys
 
 EPOCH = "1970-01-01T00:00:00Z"
+# Newest guids kept after every merge (see docstring). Keep in sync
+# with maintenance.KEEP — tests.py T26 asserts they match.
+KEEP = 200
 
 
 def _as_dict(data):
@@ -84,6 +100,16 @@ def merge_seen(ours, theirs):
         out["deliveries"] = deliveries
     else:
         out.pop("deliveries", None)
+    # Post-union prune (see docstring): bound growth on EVERY merge so
+    # a stale origin copy cannot resurrect pruned guids. Pending
+    # deliveries are protected; deliveries are never dropped.
+    if len(guids) > KEEP:
+        ranked = sorted(guids, key=lambda g: seen_at.get(g) or EPOCH)
+        kept = set(ranked[-KEEP:]) | (set(deliveries) & set(guids))
+        guids = sorted(kept)
+        out["guids"] = guids
+        seen_at = {g: ts for g, ts in seen_at.items() if g in kept}
+        out["seen_at"] = seen_at
     for f in ("last_check", "last_check_attempt"):
         o, t = ours.get(f), theirs.get(f)
         if o and (not t or o > t):

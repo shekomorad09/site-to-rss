@@ -75,8 +75,10 @@ class Handler(BaseHTTPRequestHandler):
         if method == "sendMessage":
             with STATE.lock:
                 STATE.sent.append(params)
-            print(f"stub: sendMessage chat={params.get('chat_id')} "
-                  f"text={str(params.get('text'))[:80]!r}", flush=True)
+            # Public log: never print chat id or message/card text.
+            print(f"stub: sendMessage recorded "
+                  f"(text {len(str(params.get('text') or ''))} chars)",
+                  flush=True)
             self._send_json({"ok": True,
                              "result": {"message_id": len(STATE.sent)}})
             return

@@ -549,7 +549,7 @@ class Bot:
             try:
                 ids.append(int(c))
             except ValueError:
-                print(f"  ! ignoring bad ALLOWED_CHAT_IDS entry: {c!r}")
+                print("  ! ignoring bad ALLOWED_CHAT_IDS entry (value withheld from public log)")
         if ids:
             return ids
         out = []
@@ -557,7 +557,7 @@ class Bot:
             try:
                 out.append(int(c))
             except (TypeError, ValueError):
-                print(f"  ! ignoring bad allowed_chat_id in state: {c!r}")
+                print("  ! ignoring bad allowed_chat_id in state (value withheld from public log)")
         return out
 
     def is_allowed(self, chat_id):
@@ -1454,7 +1454,7 @@ class Bot:
             try:
                 targets.append(int(env_chat))
             except ValueError:
-                print(f"  ! ignoring bad TELEGRAM_CHAT_ID: {env_chat!r}")
+                print("  ! ignoring bad TELEGRAM_CHAT_ID (value withheld from public log)")
         for c in self.allowed_ids():
             if c not in targets:
                 targets.append(c)
@@ -1517,13 +1517,15 @@ class Bot:
                     try:
                         status = post_item(self.api, chat_id, it, tmpl)
                     except Exception as e:
-                        print(f"  ! post failed {it['link']} "
-                              f"-> {chat_id}: {e}")
+                        # Public log: item link + error only — never
+                        # the chat id or card content.
+                        print(f"  ! post failed {it['link']}: {e}")
                         # M1: a failed intended send is a check failure
                         # (nonzero exit, last_check NOT advanced) so a
                         # completion marker never calls this window
                         # done. One entry per check — the log line above
-                        # carries the item/chat detail. A text fallback
+                        # carries the item detail (no chat id: public
+                        # log). A text fallback
                         # that SUCCEEDS is not a failure: post_item
                         # only raises when every delivery route failed.
                         if "telegram" not in self.check_failures:
